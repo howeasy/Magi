@@ -61,8 +61,13 @@ say what you checked; the docs record versions for that reason.
   need.
 - Comments say why. `// ponytail:` marks a deliberate ceiling and names the
   upgrade path.
+- No agent-facing text (skills, protocol, schema) names a model an agent could copy: models come from
+  a lookup (`skills/PROTOCOL.md`, Models), so an example cannot go stale or be
+  guessed into a failing run.
 - Every error the bridge returns names its code and what to do next; the
-  agent reading it has no other feedback.
+  agent reading it has no other feedback. A new code gets its next step in
+  `src/peer.mjs` (`RUN_NEXT` for a run that ends badly) and a row in
+  `skills/PROTOCOL.md`, "Failures and waits".
 - Private formats (the Claude inbox frame, the Codex desktop steer channel,
   the omp extension API) are pinned to versions in `VERIFIED_VERSIONS`
   in `src/install.mjs`; bump after re-checking.
@@ -78,3 +83,9 @@ say what you checked; the docs record versions for that reason.
 - Native messaging, compared: `docs/parity.md`.
 - The mod as a person sees it, and installing: `docs/install.md`.
 - Symptoms and error codes: `docs/troubleshooting.md`, after `magi doctor`.
+- The fleet worker layer (slots and queue, lanes, spent-quota cooldowns, the push
+  hook, `fleet status`): `docs/usage.md` from "Lanes" through "Fleet status";
+  why: `docs/adr/0003-*`, `0004-*`.
+- Deploying to other hosts, and proving it live: `docs/install.md`,
+  "Deploying to other hosts". Stage with
+  `git -c core.autocrlf=false archive`; a working copy here is CRLF.

@@ -564,16 +564,44 @@ A reply is filed in the mailbox as `delivered: false` and marked with the
 time once dispatch into the orchestrator succeeds; this is not proof of
 model consumption.
 
-Background admission is synchronous and process-wide across adapters:
-`MAGI_MAX_BACKGROUND` defaults to 4; `BACKGROUND_LIMIT` names waiting,
-`wait:true`, or raising the cap and restarting as alternatives. Slots release
-on success and failure. Execution tracks children independently of ledger rows;
+Background admission is host-wide, across servers and adapters (ADR 0003,
+`src/slots.mjs`): every headless run takes a `slots` ledger record per pool it
+belongs to (`background`, `worker` for a run with `allowWrites`, and a lane's
+`lane:<name>`; a run on another machine only `host:<name>`), owned by the server's pid and birth marker. Admission is one
+SQLite transaction, so two servers cannot together exceed a cap. A full pool
+queues the run (a `queued` record, first come first served per pool) up to
+`MAGI_QUEUE_DEPTH`; the server polls the ledger every `MAGI_QUEUE_POLL_MS` and
+starts it when the runs ahead release. The card's round carries `queued`
+while it waits, and `magi log` shows `queued`. `BACKGROUND_LIMIT` appears only
+when the queue is also full. A dead owner's slots are reaped by the next
+admission, which closes the rounds they owned `INTERRUPTED`. Slots release on
+success and failure. Execution tracks children independently of ledger rows;
 server exit, SIGTERM and stdin closure kill them. POSIX `runCli` children own
 detached process groups; cancellation and timeout kill the group. Windows uses
 `taskkill /T /F`. stdout/stderr have separate UTF-8 decoders, flushed on close.
 A descendant that inherited the pipes can outlive the child and a tree kill, so
 `runCli`, like `spawnChannel`, closes them two seconds after the child exits
 (`EXIT_DRAIN_MS`): a run that exited 0 is never reported as a timeout.
+
+**Lanes, cooldowns and the fleet's ledger records** (ADR 0003, 0004). Four
+namespaces in the host ledger carry what several servers share: `slots` (a
+run's pools, its owner's pid and birth marker, `running` or `queued`),
+`cooldowns` (one per provider, `harness|model`, with the end time and where it
+came from), `workers` as before, and the cards themselves, whose rounds now
+record `lane` ({name, model, requested}), `model`, `attempts` (each try on a
+lane and how it ended), `queued`, `replyFile` and `ref` on the card.
+`src/quota.mjs` is pure text (is this a spent limit, when does it end);
+`src/lanes.mjs` loads `lanes.json`, plans a lane against the cooldowns and views
+it; `runLaned` in `src/serve.mjs` is the one place a spent limit during a run
+becomes a second run, and it checks the git tree (HEAD plus the hash of
+everything in it) is unchanged before it does. `src/hooks.mjs` is called from
+`state.mjs` after the lock that closes a round, files a notice, or records a
+blocked reply. A server's exit hook (`interruptActiveRuns`) and the reaper
+(`reapOrphans`, every live server every 10 s and `magi sweep`) are the two ways
+a dead server's rounds close `INTERRUPTED`; the reaper works from the slot
+records, so it needs no live peer to ask. `src/replies.mjs` writes pointer-mode
+replies under `<MAGI_HOME>/replies`. `src/fleet-status.mjs` and
+`src/deploy-check.mjs` read the ledger and the files and change nothing.
 
 **Dispatch certainty.** A failed target lookup never opens a round. A live
 dispatch failure explicitly marked `dispatchUncertain: false` rolls back only
@@ -785,10 +813,14 @@ drops a record whose server pid is gone. That is how a `claude -p` / `omp
 --mode rpc` / headless `codex app-server` peer is visible: it has no live
 session registry entry. (A headless Codex thread is still a thread in
 Codex's own store, started with `threadSource:"exec"` so that, like a `codex
-exec` thread, `codexPresence`'s `source in ('cli','vscode')` and,
-presumably, `thread/list`'s default listing leave it out instead of offering
-it as a live idle session; transport-recon.md section 4 has what is still
-to confirm.) Registration and removal run through transactional
+exec` thread, it is never offered as a live idle session. Codex records that
+mark as `thread_source` in its state database and stores `source` as `vscode`,
+so neither `source` nor `thread/list`, which returns `threadSource: null`,
+tells one apart: `codexWorkerThreads` and `codexPresence` read the column.
+Until 2026-12-26 nothing did, workers filled the 40 rows asked for, and
+requests with no named peer went to finished ones. `listCodexThreads` now
+pages past them, and a worker's thread is archived when its run ends and
+unarchived to resume it.) Registration and removal run through transactional
 `LEDGER_BUSY` retries. The CLI result is parsed before worker cleanup, and
 cleanup failure is reported as `WORKER_CLEANUP_FAILED` without replacing the
 answer or original execution error. Restart that server before sweeping its
@@ -915,6 +947,10 @@ SIGHUP/SIGTERM kills it at once. The grace was ten seconds until the live
 check's own Claude reviewer found it shorter than the near end's. Nothing depends
 on sshd delivering SIGHUP or on process groups, which Windows lacks.
 
+A folder that is already on the remote (`isRemoteFolder`: absolute as that
+machine writes paths, absent here) skips all of the following: the worker runs
+in it, `remoteSnapshot` reads its git state over ssh, and nothing is collected.
+
 **The work travels by git, which keeps commit hashes.** `snapshotCommit`
 makes this tree one commit without touching the index, the stash or HEAD: a
 temporary index read from HEAD, `git add -A` (so untracked files go too and
@@ -1006,6 +1042,12 @@ a late answer is still filed. Each round names its own worker, so a card
 whose rounds went to two machines is heard from on both. What waited in that
 machine's outbox then arrives after a dropped connection or a restart
 without another call.
+
+A relay announces `heartbeatMs` in its payload and the far end's hello says
+`heartbeat: true`; from then the owner pings every 30 s
+(`MAGI_RELAY_HEARTBEAT_MS`) and the far end exits after four silent beats, since
+sshd may never notice a client that vanished without closing (idle relays
+lived about a day). A side that did not announce is never timed out.
 
 **What the far end does, and only that.** `magi relay` lists and picks that
 machine's sessions, delivers into one, and pushes the outbox; it also moves
@@ -2178,7 +2220,15 @@ invisible to `git diff`. Every snapshot therefore also carries a worktree tree
 hash, computed by staging everything into a throwaway index (`GIT_INDEX_FILE`)
 and running `git write-tree`, so the real index is untouched and untracked files
 count. The request shows it as `worktree tree:`, and the ledger stores it per
-round.
+round. The blobs `add` writes go to a throwaway object store that reads through to
+the repository's (`GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`):
+only the id is kept. Written into the repository they stayed, unreferenced; one
+repository had gathered 104,185 of them, 38.8 GB (2026-12-26).
+
+A snapshot is bounded and never blocks the server: git runs asynchronously for at
+most `MAGI_SNAPSHOT_MS` (30 s), and past 200 MB or 20,000 files of untracked
+content the tree id covers tracked files only. Either way the snapshot carries a
+`note`, which the request and its receipt show, and the request goes out.
 
 The throwaway index starts as a copy of the real one, git's stat cache, so
 `add -A` re-hashes only what changed: 0.23 s instead of 1.2 s per request on a

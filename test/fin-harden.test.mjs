@@ -106,7 +106,7 @@ test('headless omp provenance uses launch approval rather than a yolo global def
 }));
 
 test('combined adapters share a background cap and release a slot after failure', () => isolated(async ({ ws, env, logFile }) => {
-  const server = await startServer('codex omp', { cwd: ws, as: 'claude', env: { ...env, MAGI_MAX_BACKGROUND: '4' } });
+  const server = await startServer('codex omp', { cwd: ws, as: 'claude', env: { ...env, MAGI_MAX_BACKGROUND: '4', MAGI_QUEUE_DEPTH: '0' } });
   try {
     const results = await Promise.all(Array.from({ length: 4 }, (_, i) =>
       server.call(i % 2 ? 'omp_peer' : 'codex_peer', { task: 'inspect ' + i, mode: 'REVIEW', delivery: 'headless', workingDirectory: ws, wait: false, timeoutMs: 60000 })));

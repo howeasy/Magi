@@ -1,6 +1,10 @@
 import { join } from 'node:path';
 
 export const EMBEDDING_MODEL = 'Xenova/all-MiniLM-L6-v2';
+// The model is most of what a server holds beyond its code. A host that runs
+// many servers (fleet workers) can leave it out and recall by keyword.
+export const EMBEDDINGS_ENV = 'MAGI_EMBEDDINGS';
+export const embeddingsOff = (env = process.env) => /^(0|false|off|no)$/i.test(env[EMBEDDINGS_ENV] ?? '');
 const services = new Map();
 let injected = null;
 
@@ -16,6 +20,10 @@ export function embeddingsFor(home) {
   service.start = () => {
     if (service.started || service.embed) return;
     service.started = true;
+    if (embeddingsOff()) {
+      service.error = `local model off on this server (${EMBEDDINGS_ENV})`;
+      return;
+    }
     if (process.env.MAGI_TEST_HOME) {
       service.error = 'model disabled in isolated tests';
       return;

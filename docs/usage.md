@@ -96,7 +96,9 @@ before, the coordinator had to pass `allowCommands: true`, and it almost
 never did (1 of 158 write-granted DELEGATE cards over the two weeks before),
 while dozens of replies said their tests could not run because `bash`
 needed an approval nobody could give. A continuation keeps the grant;
-`allowCommands: false` narrows one turn. An explicit `allowCommands: true`
+`allowCommands: false` withdraws it for the rest of the card. On Codex too: its
+worker then has no shell and reads through Magi's file tools
+(`docs/security.md`, "Codex"). An explicit `allowCommands: true`
 without a wrapper, in a review mode, without `allowWrites` or toward a live
 session is refused, so it never runs with less than was asked without saying
 so; left unset in those cases, the request goes out without commands.
@@ -227,8 +229,20 @@ brings back the recorded worker's state for status; without a fresh observation
 it says "not seen lately", not gone. For Codex it first asks that machine's
 shared app-server daemon; approval and input waits are visible there.
 
-Not yet on a remote: `allowCommands` (this server's launch wrapper contains
-workers here, not there) and `persist`. Explicit `delivery:"steer"` works for a
+A `workingDirectory` that is an absolute path on that machine, and is not a
+folder here, is worked in as it is: nothing is copied, `diffRef` is read by that
+machine's git, and edits stay there. Otherwise the tree is copied by git push,
+which skips this repository's own hooks, may take 15 minutes the first time
+(`MAGI_REMOTE_TRANSFER_MS`), and is refused with `TREE_TOO_LARGE` past 1 GB of
+untracked files. Remote runs take no worker slot here; at most
+`MAGI_MAX_REMOTE` (4) run on each machine at a time.
+
+Not on a remote: `persist`, and `allowCommands`, which is refused **by design**,
+not for want of a wrapper: a remote worker starts in a cold git-snapshot copy of
+the tree (no `target/`, no build caches), so a build or test there starts from
+nothing, and this server's launch wrapper contains workers here, not there. Work
+that needs commands runs where its build state is, by a controller on that
+machine delegating to its own workers. Explicit `delivery:"steer"` works for a
 live Codex worker loaded in that machine's shared daemon; Claude and omp still
 refuse it. An absent daemon or idle/unloaded/mismatched turn is an error, not a
 queue fallback: choose a note with `delivery:"live"` instead. This daemon route
@@ -560,13 +574,204 @@ OMP-to-OMP round trip.
 > Have Codex fact-check this on a specific model (name it as Codex does).
 
 `model` on a request names the model a headless peer runs, passed as the
-harness's own setting (`claude --model` and `omp --model`, checked against
+harness's own setting. An agent leaves it out unless you named one, and looks
+the name up (`omp models find`, `codex debug models`; `skills/PROTOCOL.md`,
+Models) rather than guessing. The pass-through was checked (`claude --model` and `omp --model`, against
 Claude 2.1.263 and omp 18.1.19; Codex's `thread/start`/`thread/resume`
 `model`, not yet run live, where `codex exec -m` was checked against 0.153.4).
 It applies only when the request goes headless: a live session runs whatever
 its human picked, and the bridge does not change that. Pair it with
 `delivery: "headless"` when the model is the point, or the request may land in
 a live session instead.
+
+## Lanes: named routes for headless workers
+
+> Delegate the rename on the deepseek lane.
+
+A lane is a name for a harness, a model, limits and an order to fall back in,
+kept on the host in `<MAGI_HOME>/lanes.json` (beside `remotes.json`; ADR 0004).
+Callers pass `lane` instead of looking a model up (`kind:"lanes"` lists them),
+and moving work to another model is an edit to the file, not a code change.
+
+```json
+{ "lanes": {
+    "deepseek": { "harness": "omp", "model": "<selector from omp models find>",
+                  "allowCommands": true, "timeoutMs": 2400000, "concurrency": 2,
+                  "fallback": ["sol"], "note": "bulk work" },
+    "sol":      { "harness": "omp", "model": "<selector>", "fallback": ["glm"] },
+    "glm":      { "harness": "omp", "model": "<selector>", "onRequest": true }
+} }
+```
+
+`deploy/lanes.example.json` is a seeded file for the fleet's hosts. `harness`
+is `omp`, `codex` or `claude` (the tool that serves it: `omp_peer`, ...);
+`model` is the harness's own name for it (omit for its default); `allowCommands`,
+`timeoutMs` apply to a card the lane opens; `concurrency` caps how many runs of
+the lane go at once on the whole host (more queue; ADR 0003); `fallback` is the
+ordered list of lanes to use when this one has spent its usage limit;
+`onRequest: true` marks a lane that is never reached by fallback, only by name.
+A file that is not valid is `BAD_CONFIG` naming the lane and field.
+
+A request with `lane` starts a fresh headless worker on this machine (not with
+`peer`, `host` or `delivery: "live"`). What the request sets itself wins: its
+`model` replaces the lane's (and then nothing falls back, since the caller named
+the model), its `timeoutMs` and `allowCommands` replace the lane's. A lane of
+another harness is `BAD_REQUEST` naming the right tool. The card records the
+lane and model on its round (`magi log`, `magi exchange`) and the receipt
+says them.
+
+`kind:"lanes"` (or `magi lanes [--json]`) shows each lane, `ok` or `cooling
+until <time>`, and how many of its runs are going or queued on the host.
+
+### A spent usage limit
+
+A headless failure whose text says the usage limit is spent ("hit your weekly
+limit", "usage limit reached (monthly, resets in 9d 14h)", Codex
+`usage_limit_reached`, "credit balance is too low") is `QUOTA_SPENT`, not
+`PEER_FAILED`, and is never retried as capacity. Magi reads the reset time from
+the text (`retry-after-ms`, "resets in 9d 14h", "resets Nov 26, 10am
+(America/Toronto)", "try again at Nov 12th, 2026 4:07 PM", a JSON
+`resets_in_seconds`) and, with none, cools the provider for an hour
+(`MAGI_QUOTA_COOLDOWN_MS`). The cooldown is stored in the host's ledger, keyed
+by harness and model, so every Magi server on the host sees it, whether or not
+the failing request named a lane.
+
+A request with a lane whose provider is cooling goes to the first fallback that
+is not, and says so ("took over from deepseek, cooling until ..."). If the whole
+chain is cooling it fails at once with `LANE_COOLING` carrying the earliest reset,
+and no card is opened. A laned run that fails on a spent limit **while running**
+is started again once on the next fallback lane, only if it cannot have written
+anything: it was read-only, or the git tree (HEAD plus everything in the
+worktree) is as it was. A run that did write, or in a tree where that cannot be
+checked, is not retried: the round closes `QUOTA_SPENT` and the message names the
+tree. A resumed session is never moved. Both attempts are on the round
+(`attempts`), and the reply says the lane changed.
+
+Failover compares the tree before and after, ignoring what `.gitignore` ignores.
+A file that changes inside the worktree and is not ignored (a `MAGI_HOME` or log
+directory placed there, build output) makes the tree look written, and the run is
+then not retried. Keep `MAGI_HOME` outside the worktree and ignore build output.
+
+`magi lanes clear [harness|model]` lifts a cooldown after a quota is topped up.
+The omp lanes have no usage API; the failure text is all Magi reads.
+
+## Project defaults
+
+What every request in a folder must say goes in `<MAGI_HOME>/projects.json`
+once, not into each request:
+
+```json
+{ "projects": {
+    "E:/work/app": {
+      "brief": "Run no tests or builds on this machine; hand back the command.",
+      "allowCommands": false,
+      "models": { "omp": "<selector>", "omp:REVIEW": "<selector>" } },
+    "*": { "brief": "..." }
+} }
+```
+
+A folder covers everything under it; the nearest entry that sets a field wins,
+and `*` comes last. `brief` (at most 4,000 characters) reaches the worker as
+PROJECT RULES on every turn. `allowCommands` can only be `false`: workers there
+get no shell, and a request that asks for one is refused. `models` names the
+model for a fresh headless worker by harness, or by harness and mode; `model`
+or `lane` on the request wins, and a resumed worker keeps its own. The file is
+read per request, so an edit needs no restart. One that is not valid refuses
+every request (`BAD_CONFIG`) instead of dropping a rule; `magi doctor` checks it.
+
+Every headless reply ends with the model that answered, and says so plainly when
+it is not the one asked for.
+
+## Running unattended
+
+A scheduler that starts a Claude session per task and lets it delegate to omp
+workers through Magi needs four things that an interactive session does not.
+Each is configured in the environment of the session's Magi server: the `env`
+of the `magi` MCP entry (`~/.claude.json`, `~/.omp/agent/mcp.json`), or the
+scheduler's own environment where it starts the server itself. A variable
+exported only in an interactive shell may not reach a server the harness
+starts, so set it in the entry and restart the harness. None changes a default.
+
+**A server that dies tells you.** When a server exits (SIGTERM, a closed stdin,
+Ctrl+C) its workers die with it. Every round it still held, running or queued,
+is closed at once with reason `interrupted`, code `INTERRUPTED` (`magi log`
+shows `interrupted (INTERRUPTED)`), a notice is filed, and its slot is released.
+The working directory, its branch and its uncommitted files are not touched, so
+the next worker finds what the first left. A server killed outright (SIGKILL,
+power) cannot run any of that; every live Magi server on the host sweeps for
+such rounds every 10 s and closes them the same way, and `magi sweep` does it
+from a script. The 8-hour `STALE` close stays as the backstop for a host with no
+live server at all.
+
+**A push hook.** `MAGI_NOTIFY_HOOK`, a JSON array argv (like
+`MAGI_WORKER_WRAPPER`), is run once per event with one JSON object on stdin,
+fire and forget: a 5 s limit, output discarded, a missing or failing hook
+changes nothing about the round. A webhook is
+`["/usr/bin/curl","-fsS","-m","5","-d","@-","https://..."]`. Events and their
+`event` field: `notice` (a notice was filed), `round_delivery_failed`,
+`round_timed_out`, `round_interrupted`, `round_stale`, and `reply_blocked` (a
+reply that says `STATUS: BLOCKED`). The object always has `magi: 1`, `event`,
+`at` (ms), `host`; round events add `taskId`, `round`, `mode`, `peer`,
+`orchestrator`, `cwd`, `ref`, `lane`, `model`, `reason`, `code`, `detail`; a
+notice adds `noticeId`, `from`, `body`. Text is redacted as everywhere else.
+An interrupted round fires once (`round_interrupted`), not again as a notice.
+The hook also gets `MAGI_HOOK_EVENT` in its environment.
+
+**No reconcile jam.** More than three answered cards with no recorded outcome
+hold a session's next new card with `RECONCILE_FIRST`. Interactive sessions keep
+that: recording what was accepted is the step that makes a peer's findings
+evidence, and a hold at the fourth card is what keeps an agent doing it. An
+unattended controller records outcomes elsewhere or never, and the hold would
+jam it. `MAGI_RECONCILE_GATE=off` in that session's environment lifts the hold
+and the "N earlier cards are not reconciled" line for that server only; cards
+still expire as unchecked after a day. Nothing else about outcomes changes.
+
+**No idle relays.** A relay to another machine (`host:`) pings every 30 s
+(`MAGI_RELAY_HEARTBEAT_MS`) and the far end exits after four silent beats, so a
+connection that died without closing (a machine that slept, a dropped network)
+no longer leaves a `magi relay` process on the other side for a day. Pings go
+only to a far end whose hello says it answers them, and a far end only times out
+an owner that announced a heartbeat, so mixed versions behave as before.
+
+## Keeping replies, and their cost, out of the controller's context
+
+A controller that delegates dozens of cards pays for every reply in its own
+context (a worker's final message can be 80,000 characters), and for the fixed
+protocol text around it.
+
+**Pointer mode.** `pointer: true` on a headless request (or `"pointer": true` on
+a lane, which the request's own value overrides) returns the worker's STATUS
+line and SUMMARY section, or the start of its message, cut to
+`MAGI_POINTER_CHARS` (default 2000, 200 to 20000), then one line: the full
+reply's length, its SHA-256 and its path, a file under `<MAGI_HOME>/replies`.
+`sha256sum <path>` equals the hash in the line, so what the controller reads
+later is what the worker said. It applies to a blocking reply and to the
+`PEER REPLY` turn alike; `magi mail` and `magi exchange` keep the whole text as
+always, the round records `replyFile` (path, hash, length), and `magi sweep`
+removes the files after 30 days. A reply that already fits says "This is the
+whole reply." A store that fails (no space, a path in the way) costs the
+pointer, never the reply: the full text comes back with a line saying why. The
+default is off.
+
+**Less boilerplate.** The receipt a background request returns and the closing
+paragraph of a `PEER REPLY` are shorter, and a session that opened a card in the
+last two hours (verified identity only) gets a one-line form of each, since it
+has read the guidance. Measured on a fixture of one background card with a
+4,000-character reply, as a caller's session sees it (the receipt's
+`structuredContent` plus the reply's header and footer): the first card of a
+session 1,171 to 971 characters (-17%), later cards 1,330 to 849 (-36%). The
+protocol headers, and the first sentence of the footer, which the magi-view mod
+cuts at, are unchanged. Pointer mode is the larger lever: it is the reply, not
+the boilerplate, that is 80,000 characters.
+
+**Tags and cost per PR.** `ref` on a request (and on an `outcome`, which may set
+or correct it) is one line, at most 120 characters, stored on the card and shown
+by `magi log` (`ref=`), `magi status` (cards carry `ref`, `lane` and `queued`),
+the fleet document and hook payloads. `magi usage --by-ref [--json]` sums
+recorded input and output tokens (and priced spend where a harness reports one)
+over every round of every card with each `ref`, with the lanes and models that
+ran; untagged cards are one row, so the total adds up. Tokens per PR is the
+`tokens` of that PR's row.
 
 ## Having omp's advisor watch a delegated worker
 
@@ -606,7 +811,10 @@ finding.
   model shares its blind spots, so Magi never starts one. It takes the first
   candidate that is a different model, a different vendor first, and the reply
   says which model watched (`omp's advisor ran on openrouter/deepseek/... (a
-  different vendor from the worker's openai-codex/<worker-model>)`). The worker is
+  different vendor from the worker's openai-codex/<worker-model>)`). It says "ran"
+  only when omp's own record shows a finished review: an advisor whose account
+  is out of credit fails every call without a word on the worker's side, and
+  the reply then says it "did not review this run" and why. The worker is
   the request's `model`, else your omp `modelRoles.default`; the candidates are
   `MAGI_OMP_ADVISOR_MODELS` (an ordered, comma-separated list on the server)
   and then your omp `modelRoles.advisor`. When none differs, an explicit
@@ -761,7 +969,8 @@ continuing a card keeps its recorded worker, not an arbitrary persona.
 
 `kind: "transcript"` with `peer` reads the last lines of one session's
 conversation (20 by default, at most 50) before an agent decides what, or
-whether, to ask. PROTOCOL: Who is reachable.
+whether, to ask. With a card's `taskId` it reads that card's headless worker
+instead, even after it failed. PROTOCOL: Who is reachable.
 
 ## Just telling the peer something
 
@@ -971,7 +1180,13 @@ cached under `<MAGI_HOME>/models`. Model loading/downloads and unit embedding
 run lazily in the background: a request never waits for a download. Recall
 uses keywords until the model/vectors are ready, or if loading fails; fix
 network/cache access and restart to retry. No remote embedding service or
-Python runtime is required. The old mnemosyne experiment was removed on
+Python runtime is required. `MAGI_EMBEDDINGS=off` in a server's environment
+leaves the model unloaded, for a host running many servers: recall and the
+`MEMORY` digest use keywords, and its sweep leaves old card bodies alone. A
+server on the same machine with the model computes the missing vectors and
+summarizes those cards; where every server runs without it, nothing does until
+you run `magi sweep` with the setting unset.
+The old mnemosyne experiment was removed on
 2026-09-15 because it added both a Python runtime and an MCP hop.
 
 ## Flagging something for you
@@ -1001,9 +1216,12 @@ unit that matters is the rolling window. `magi usage` prints both
 accounts' windows:
 
 ```
-claude: 5h 37% (resets 2026-09-15 02:40), 7d 61% (resets 2026-09-20 10:26)
+claude: 7d 61% (resets 2026-09-20 10:26)
 codex (pro): 7d 99% (resets 2026-09-19 11:34)
 ```
+
+The 5-hour window is deliberately not reported, for Claude or Codex (only the
+weekly limit stops a fleet for long); the statusline line shows `7d` only.
 
 Codex is read live from the app-server (`account/rateLimits/read`, 0.153.4:
 plan, primary window, per-model breakdown). Claude only reports its windows
@@ -1090,6 +1308,69 @@ The commands that act are `magi notices --read`, `magi close`, `magi spawn`,
 `magi sweep` and `magi mail --drain`. The local web dashboard (`magi
 dashboard`) was removed in 2026-10.
 
+### Fleet status, for a TUI
+
+`magi fleet status --json` reads `<MAGI_HOME>/remotes.json`, asks every host
+`magi fleet report --json` over the same ssh the relay uses (keepalives,
+`BatchMode`, 15 s per host, `--timeout-ms` or `MAGI_FLEET_TIMEOUT_MS` to change
+it), all hosts at once, and prints one JSON document. Read only: a host's report
+reads its ledger and changes no record (it opens the database as any Magi
+command does, which takes the schema lock for a moment), so it can run against a host that is
+working. `--host a,b` picks hosts; `--local` adds this machine as `local`; plain
+`magi fleet status` prints the same as text. A host that does not answer is
+`reachable: false` with `error` `TIMEOUT` or `REMOTE_UNREACHABLE`, never a failed
+command; a host whose Magi is too old to know `fleet report` is
+`reachable: true, error: "REMOTE_UNSUPPORTED"` (`magi deploy-check` shows how far
+behind it is). Exit code 0 either way.
+
+The contract is these field names; `schema` (now `1`) changes only when one is
+removed or changes meaning, and new fields may appear without it.
+
+```
+{ schema, generatedAt,
+  summary: { hosts, reachable, unreachable, workers, queued, cooling },
+  hosts: [ {
+    host,            // the name in remotes.json
+    reachable,       // false: only host, error, message follow
+    error, message,  // null when fine; TIMEOUT | REMOTE_UNREACHABLE | REMOTE_UNSUPPORTED | REPORT_FAILED
+    hostname, home, observedAt, schema,
+    limits:   { background, worker, queueDepth },
+    inFlight: { background, worker, total },
+    workers:  [ { taskId, round, harness, mode, lane, model, ref, cwd, orchestrator,
+                  state: "running", ageSec, pools, pid } ],
+    queued:   [ { taskId, round, harness, mode, lane, model, ref, cwd, orchestrator,
+                  state: "queued", ageSec, position, pools } ],
+    lanes:    [ { name, harness, tool, model, onRequest, allowCommands, timeoutMs, concurrency,
+                  fallback, state: "ok"|"cooling", coolingUntil, stateText, inFlight, queued } ],
+    cooldowns:[ { key, harness, model, until, source: "parsed"|"default", reason } ],
+    failures: { windowHours, total, byReason: { <code>: n }, recent: [ { taskId, round, code,
+                reason, at, ref, lane, model, detail } ] },   // delivery_failed, timed_out, interrupted, STALE
+    usage:    { claude: { windows: [ { label: "7d"|"spend", usedPercent, resetsAt } ], at } | null }
+  } ] }
+```
+
+Times are epoch milliseconds except `ageSec`. `usage.claude` is present only on a
+host whose Claude statusline runs `magi statusline` (`magi install --usage`) and
+rendered in the last ten minutes.
+
+`limits` is read where `fleet report` runs, from that process's environment and
+the defaults, not from the harness's MCP servers; a server whose `env` sets
+`MAGI_MAX_WORKERS` is not reflected there. `workers` and `queued` come from the
+shared slot records and are exact.
+
+### Is each host running this code?
+
+Hosts deployed by copy hold plain file copies of Magi, so nothing else says which are
+behind. `magi deploy-check [--host a,b] [--root <dir>] [--root-on host=<dir>]`
+hashes the files that run (`bin/`, `src/`, `omp/`, `skills/`, `deploy/`,
+`package.json`, `package-lock.json`; line endings normalised, so a Windows
+checkout equals its LF copy on a host) here and on each host in `remotes.json`
+(a script sent to the host's own node on stdin, so it works against any Magi
+version), and lists per host the files that differ, are missing there, or are
+only there, with the git head where the copy is a checkout. It copies nothing and
+writes nothing; it names what to copy. `--json` is the same data. Exit 0 in sync,
+1 drift, 3 a host could not be checked.
+
 ## Checking state
 
 ```bash
@@ -1127,6 +1408,9 @@ no reply will come. The answer says what happened: `stopped`; `finishing`, when
 the worker had already answered, so that reply stands and is still recorded;
 `queued`, when the server that holds the worker has not taken the stop within 5
 seconds (it polls about once a second; `magi status` shows whether it ended);
+`dequeued`, when the run was still waiting for a worker slot (any `close`, with
+or without `stop`, takes it out of the queue, and the server holding it sees the
+closed round on its next poll and starts nothing);
 or `none`, when no headless worker runs on the card. A live session is never
 stopped by this: send it a note asking it to stop. A stop is for background
 (`wait:false`) runs, since a blocking request holds the orchestrator's own
@@ -1153,10 +1437,29 @@ headless process; it does not close a live peer's round. A reply already
 assigned to that cancelled waiter remains durable and is handed out of band
 once no other waiter owns it. An acknowledged background headless run
 continues independently of that call, but not of its server: server exit,
-stdin closure and SIGTERM stop tracked headless children. Each server permits
-four concurrent background runs by default (`MAGI_MAX_BACKGROUND`);
-`BACKGROUND_LIMIT` names waiting, `wait:true`, or changing the cap and
-restarting as the next step. Worker cleanup failures do not discard completed
+stdin closure and SIGTERM stop tracked headless children. Worker slots are
+host-wide (ADR 0003): four background runs and two writing runs at a time on
+the machine, whichever servers started them (`MAGI_MAX_BACKGROUND`,
+`MAGI_MAX_WORKERS`). Two writing runs may share a folder, but the second
+request's result says so (`another writing run is already in this folder`),
+because their edits mix and one's tests can fail on the other's changes; it
+compares the working directory only, and sees headless runs on this machine.
+A request over a cap is accepted as `queued`
+(`deliveryStatus: "queued"`, `queued: true`, `queueAhead` in the receipt, and
+`queued` in `magi log`) and starts when a slot frees, waiting at most
+`MAGI_QUEUE_WAIT_MS` (30 min) in a queue of at most `MAGI_QUEUE_DEPTH` (8);
+`BACKGROUND_LIMIT` appears only when the queue is also full, and
+`MAGI_QUEUE_DEPTH=0` restores the old refusal. `magi queue` lists what runs and
+waits, and `magi queue first <task_id>` moves one to the front.
+`magi queue move <task_id> <host>` sends one to a machine in `remotes.json`: it
+leaves this machine's caps for that one's (`MAGI_MAX_REMOTE`), keeps its card,
+and from there is what it would be if sent with `host`: a copy of the tree as it is
+when the run starts, no shell commands, and edits that come back as branch `magi/<task_id>`. A run
+stays here, and the command says why, when it was asked for with
+`allowCommands: true`, continues a worker's session, compares two folders, or
+works in a folder with no commit; so does one held by a server started before
+this command existed. A queued run's time limit
+starts when it starts. Worker cleanup failures do not discard completed
 answers. A failed background ledger commit reports the answer or execution
 error in a notice and the server error log; inspect `magi log --task <id>` and
 `magi mail --task <id>` before retrying.

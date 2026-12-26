@@ -127,7 +127,7 @@ test('a headless request does not block: the reply arrives later, filed and deli
   const res = await engine.handleRequest({ task: 'review this', mode: 'REVIEW', workingDirectory: ws }, {});
   assert.equal(res.isError, undefined);
   assert.equal(res.structuredContent.waiting, false);
-  assert.match(res.content[0].text, /running in the background/);
+  assert.equal(res.structuredContent.deliveryStatus, 'running', 'the receipt says the run is going, not that the reply is here');
   const taskId = res.structuredContent.taskId;
   assert.equal(state.readTask(taskId).rounds[0].replied, false);
 
@@ -151,8 +151,9 @@ test('a headless request does not block: the reply arrives later, filed and deli
   assert.match(delivered[1].text, /failed: PEER_FAILED/);
 
   // wait:true is the inline path.
+  resolveRun = null;
   const p = engine.handleRequest({ task: 'inline', mode: 'REVIEW', workingDirectory: ws, wait: true }, {});
-  await new Promise((r) => setTimeout(r, 50));
+  while (!resolveRun) await new Promise((r) => setTimeout(r, 10)); // the snapshot before it runs git
   resolveRun({ inlineReply: 'SUMMARY\ninline answer', via: 'headless' });
   const res3 = await p;
   assert.match(res3.content[0].text, /inline answer/);

@@ -206,3 +206,26 @@ test('an initial request uses its generated card id for a late next hint', async
   assert.equal(result.structuredContent.deliveryHints[0].taskId, result.structuredContent.taskId);
   assert.match(result.structuredContent.next, /may have been held.*check\/approve there or resend/);
 });
+
+test('a card with an outcome gets no held-for-approval hint for its reply', () => {
+  const now = Date.now();
+  const task = (extra) => ({ taskId: 'magi-settled-hint', orchestrator: 'claude', peer: 'omp', mode: 'REVIEW', ...extra,
+    rounds: [{ round: 1, openedAt: now - 700000, replied: true, repliedAt: now - 600000,
+      deliveries: { claude: { to: 'claude', toRole: 'orchestrator', via: 'live:coordinator', at: now - 600000, deliveryStatus: 'unconfirmed' } } }] });
+  assert.match(channelsOf([task()], now)[0].statusText, /may have been held/);
+  const settled = channelsOf([task({ outcome: { at: now }, archivedCovered: true })], now)[0];
+  assert.doesNotMatch(settled.statusText, /may have been held/);
+});
+
+test('recording an outcome on an answered card raises no held-for-approval hint', async (t) => {
+  const f = await fixture(t, 'claude');
+  const taskId = 'magi-outcome-hint';
+  state.openRound({ taskId, orchestrator: 'claude', peer: 'omp', mode: 'REVIEW', round: 1, cwd: f.cwd });
+  state.recordReply({ taskId, from: 'omp', round: 1, body: 'STATUS: RESOLVED' });
+  state.recordCardDelivery(taskId, 1, { to: 'claude', toRole: 'orchestrator', via: 'live:coordinator', target: f.target, at: Date.now() - 600000, deliveryStatus: 'unconfirmed', marker: 'magi-delivery:never', cursor: 0, transcriptPath: f.path });
+  const engine = makeEngine({ orchestrator: 'claude', peerName: 'omp', replyTool: 'omp_peer', resolveOrigin: async () => ({ target: { agent: 'claude', id: 'coordinator' } }) });
+  const result = await engine.handleOutcome({ taskId, accepted: 1, body: 'checked', workingDirectory: f.cwd });
+  assert.notEqual(result.isError, true, textOf(result));
+  assert.equal(result.structuredContent.deliveryHints, undefined);
+  assert.doesNotMatch(textOf(result), /may have been held/);
+});

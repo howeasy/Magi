@@ -251,15 +251,15 @@ async function codexHomeWith(dir, threads) {
   const { DatabaseSync } = await import('node:sqlite');
   mkdirSync(join(dir, 'thread-writer-locks'), { recursive: true });
   const state = new DatabaseSync(join(dir, 'state_5.sqlite'));
-  state.exec('create table threads (id text primary key, name text, cwd text, preview text, git_branch text, model text, agent_nickname text, agent_role text, recency_at int, archived int, source text)');
+  state.exec('create table threads (id text primary key, name text, cwd text, preview text, git_branch text, model text, agent_nickname text, agent_role text, recency_at int, archived int, source text, thread_source text)');
   const history = new DatabaseSync(join(dir, 'thread_history_1.sqlite'));
   history.exec(`create table thread_turns (thread_id text, turn_id text, rollout_ordinal int, status text, started_at int, completed_at int);
     create table thread_items (thread_id text, turn_id text, item_id text, rollout_ordinal int, created_at_ms int, item_json text, item_type text);`);
-  const thread = state.prepare('insert into threads values (?, ?, ?, null, null, null, null, null, ?, ?, ?)');
+  const thread = state.prepare('insert into threads values (?, ?, ?, null, null, null, null, null, ?, ?, ?, ?)');
   const turn = history.prepare('insert into thread_turns values (?, ?, 0, ?, ?, ?)');
   const item = history.prepare("insert into thread_items values (?, ?, ?, 0, ?, '{}', 'agentMessage')");
   for (const t of threads) {
-    thread.run(t.id, t.id, t.cwd, t.startedAt, t.archived ? 1 : 0, t.source ?? 'vscode');
+    thread.run(t.id, t.id, t.cwd, t.startedAt, t.archived ? 1 : 0, t.source ?? 'vscode', t.threadSource ?? null);
     turn.run(t.id, `${t.id}-turn`, t.status, t.startedAt, t.completedAt ?? null);
     for (const [i, at] of (t.items ?? []).entries()) item.run(t.id, `${t.id}-turn`, `${t.id}-${i}`, at);
     if (t.locked) writeFileSync(join(dir, 'thread-writer-locks', `${t.id}.lock`), '');
@@ -303,6 +303,8 @@ test('magi status counts the project\'s Codex threads from its databases, by the
     { id: 'saved', cwd: ws, status: 'completed', startedAt: s(49 * H), completedAt: s(48 * H) },
     // Not interactive threads: a headless exec run and an archived one.
     { id: 'headless', cwd: ws, status: 'inProgress', startedAt: s(60_000), items: [now - 30_000], source: 'exec' },
+    // A worker on an app-server, as Magi starts them: an interactive source, told apart by thread_source.
+    { id: 'worker', cwd: ws, status: 'completed', startedAt: s(120_000), completedAt: s(60_000), threadSource: 'exec' },
     { id: 'archived', cwd: ws, status: 'inProgress', startedAt: s(60_000), items: [now - 30_000], archived: true },
   ]);
 

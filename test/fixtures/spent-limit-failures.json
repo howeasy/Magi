@@ -1,0 +1,23 @@
+{
+  "note": "Failure texts recorded from real rounds, 2026-11. org ids are masked. `notSpent` is constructed (capacity, auth and unrelated limit text that must stay out of the breaker). Used to pin the spent-limit classifier and the reset-time parser.",
+  "cases": [
+    { "lane": "omp", "text": "429 Go usage limit exceeded (type=GoUsageLimitError) retry-after-ms=234242000", "retryAfterMs": 234242000 },
+    { "lane": "omp", "text": "429 OpenCode Go usage limit reached (monthly, resets in 9d 11h). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/org_XXXX/go. (type=GoUsageLimitError) retry-after-ms=818985000", "retryAfterMs": 818985000 },
+    { "lane": "omp", "text": "429 OpenCode Go usage limit reached (monthly, resets in 9d 14h). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/org_XXXX/go. (type=GoUsageLimitError) retry-after-ms=829011000", "retryAfterMs": 829011000 },
+    { "lane": "omp", "text": "429 OpenCode Go usage limit reached (monthly, resets in 12d). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/org_XXXX/go. (type=GoUsageLimitError) retry-after-ms=1036950000 (This worker ran on remote \"worker-3\": fix it there, over `ssh worker-3`.)", "retryAfterMs": 1036950000 },
+    { "lane": "claude", "text": "claude exited with code 1: You've hit your weekly limit · resets Nov 19, 10am (America/Toronto)", "resets": { "month": 11, "day": 19, "hour": 10, "zone": "America/Toronto" } },
+    { "lane": "claude", "text": "claude exited with code 1: You've hit your weekly limit · resets 10am (America/Toronto)", "resets": { "hour": 10, "zone": "America/Toronto" } },
+    { "lane": "claude", "text": "claude exited with code 1: You've hit your weekly limit · resets Nov 26, 10am (America/Toronto) (This worker ran on remote \"worker-3\": fix it there, over `ssh worker-3`.)", "resets": { "month": 11, "day": 26, "hour": 10, "zone": "America/Toronto" } },
+    { "lane": "claude", "text": "claude exited with code 1: Credit balance is too low", "noReset": true },
+    { "lane": "codex", "text": "Codex error event: The usage limit has been reached (code=usage_limit_reached)", "noReset": true },
+    { "lane": "codex", "text": "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 12th, 2026 4:07 PM.", "resets": { "year": 2026, "month": 11, "day": 12, "hour": 16, "minute": 7 } }
+  ],
+  "notSpent": [
+    "429 Too Many Requests: rate limit exceeded, retry in a few seconds",
+    "Codex is at capacity right now. Please try again in a moment.",
+    "overloaded_error: Overloaded",
+    "claude exited with code 1: Not logged in · Please run /login",
+    "omp exited with code 1: TypeError: Cannot read properties of undefined (reading 'limit') at x.js:429:12",
+    "error: the test limit of 4 was exceeded in module parser::tests"
+  ]
+}

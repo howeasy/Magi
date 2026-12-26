@@ -214,11 +214,13 @@ test('--config is given whenever there is an overlay, with or without --advisor'
 
 test('the line the caller reads says which model reviewed, and warns when omp shows it matched the worker after all', () => {
   const plan = chooseAdvisor({ worker: parseSelector(GPT), candidates: [DEEPSEEK] });
-  assert.equal(advisorLine(plan, 'openai-codex/gpt-6.1-sol'), `\n[magi] omp's advisor ran on ${DEEPSEEK} (a different vendor from the worker's ${GPT}).`);
-  assert.equal(advisorLine(plan, undefined), advisorLine(plan, 'openai-codex/gpt-6.1-sol'));
-  assert.match(advisorLine(plan, 'openrouter/deepseek/deepseek-v4.1-flash'), /is the model the worker actually ran on .* less independent\. Pass model to pin the worker/);
+  const ran = { reviews: 3, failed: 0 };
+  assert.equal(advisorLine(plan, 'openai-codex/gpt-6.1-sol', ran), `\n[magi] omp's advisor ran on ${DEEPSEEK} (a different vendor from the worker's ${GPT}).`);
+  assert.equal(advisorLine(plan, undefined, ran), advisorLine(plan, 'openai-codex/gpt-6.1-sol', ran));
+  for (const turns of [null, { reviews: 0, failed: 0 }, { reviews: 0, failed: 2, error: 'x' }]) assert.doesNotMatch(advisorLine(plan, undefined, turns), /advisor ran/);
+  assert.match(advisorLine(plan, 'openrouter/deepseek/deepseek-v4.1-flash', ran), /is the model the worker actually ran on .* less independent\. Pass model to pin the worker/);
   const sameVendor = chooseAdvisor({ worker: parseSelector(GPT), candidates: ['openai-codex/gpt-5.6-luna'] });
-  assert.match(advisorLine(sameVendor), /the same vendor as the worker's .*, but a different model/);
+  assert.match(advisorLine(sameVendor, undefined, ran), /the same vendor as the worker's .*, but a different model/);
   assert.equal(advisorLine(null), '');
 });
 

@@ -67,6 +67,9 @@ function usage() {
   magi advisor-sync [off|1|3|5|strict|default]
                           operator's omp advisor backlog setting here (unset by default)
   magi sweep           maintain ancillary state; summarize/trim old closed-card exchanges
+  magi queue [--json] | queue first <task_id> | queue move <task_id> <host>
+                          the workers running and queued on this host; first moves one to the front,
+                          move sends a queued one to a machine in remotes.json
   magi queue-clean --thread <id|exact-name> [--apply]
                           preview/remove only verified superseded queue notes
   magi install         register MCP servers and install both skills
@@ -74,7 +77,19 @@ function usage() {
       --usage             chain 'magi statusline' into Claude's statusLine so
                           'magi usage' shows Claude's windows and 'magi peers' its cache warmth
                           (alone it does only this; with --claude/--codex/--omp, both)
-  magi usage           subscription windows for Claude and Codex, per account
+  magi usage [--by-ref [--json]]
+                          subscription windows for Claude and Codex, per account; --by-ref sums
+                          recorded tokens (and priced spend) per 'ref' tag over every card
+  magi lanes [--json] | lanes clear [harness|model]
+                          the lanes in <MAGI_HOME>/lanes.json: state, what runs on each, and
+                          the spent-quota cooldowns; clear lifts one (or all)
+  magi fleet status [--json] [--host a,b] [--local]
+                          every host in remotes.json over ssh, in parallel, 15 s each, as one JSON
+                          document (workers, queued rounds, lane cooldowns, recent failures, Claude
+                          usage); a host that is down is marked unreachable, not an error. Read only.
+  magi deploy-check [--host a,b] [--root <dir>] [--root-on host=<dir>] [--json]
+                          do the Magi files on each host match this checkout (hashes, line endings
+                          normalised)? Prints the drift and copies nothing; exit 1 on drift
   magi uninstall       remove them again
   magi help | --help   this text (after a command too: the command does not run)
 `);
@@ -204,6 +219,8 @@ async function main() {
             (s.peerStatus ? `  peer=${s.peerStatus}${s.peerStatus === 'resolved' || !s.peerStatusReason ? '' : ` (${s.peerStatusReason.slice(0, 60)})`}` : '') +
             (s.diff ? `  diff=${s.diff}` : '') +
             (s.commands ? `  commands=${s.commands} round${s.commands === 1 ? '' : 's'}` : '') +
+            (s.ref ? `  ref=${s.ref}` : '') +
+            (s.lane ? `  lane=${s.lane}` : '') +
             (s.costUsd != null ? `  $${s.costUsd.toFixed(2)}` : s.tokens ? `  ${tokFmt(s.tokens)} tok` : '') +
             (s.outcome ? `  outcome=${s.outcome}` : ''),
         );
@@ -270,12 +287,43 @@ async function main() {
       return;
     }
     case 'usage': {
+      const { values: uv } = parseArgs({ args: rest, options: { 'by-ref': { type: 'boolean' }, json: { type: 'boolean' } } });
+      if (uv['by-ref']) {
+        // Tokens per outside id (a PR, a fleet task), summed over every round of every card tagged with it.
+        const { usageByRef } = await import(mod('src', 'usage.mjs'));
+        const { listTasksWithArchive } = await import(mod('src', 'state.mjs'));
+        const rows = usageByRef(listTasksWithArchive());
+        if (uv.json) { console.log(JSON.stringify({ rows })); return; }
+        const tok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
+        console.log(`${'REF'.padEnd(24)} ${'CARDS'.padStart(5)} ${'ROUNDS'.padStart(6)} ${'TOKENS'.padStart(9)} ${'IN'.padStart(9)} ${'OUT'.padStart(9)} ${'COST'.padStart(8)}  LANES / MODELS`);
+        for (const r of rows) console.log(`${(r.ref ?? '(untagged)').slice(0, 24).padEnd(24)} ${String(r.cards).padStart(5)} ${String(r.rounds).padStart(6)} ${tok(r.tokens).padStart(9)} ${tok(r.inputTokens).padStart(9)} ${tok(r.outputTokens).padStart(9)} ${(r.costUsd != null ? `$${r.costUsd.toFixed(2)}` : '-').padStart(8)}  ${[...r.lanes, ...r.models].join(', ')}`);
+        return;
+      }
       const { usageSummary } = await import(mod('src', 'usage.mjs'));
       const u = await usageSummary();
       const fmt = (w) => `${w.label} ${w.usedPercent != null ? `${Math.round(w.usedPercent)}%` : '?'}${w.resetsAt ? ` (resets ${new Date(w.resetsAt).toISOString().slice(0, 16).replace('T', ' ')})` : ''}`;
       console.log(u.claude ? `claude: ${u.claude.windows.map(fmt).join(', ')}  (from session ${u.claude.from.slice(0, 8)}, ${Math.round((Date.now() - u.claude.at) / 60000)}m ago)` : 'claude: no recent statusline data (run "magi install --usage" and let a session render)');
       if (u.codex?.error) console.log(`codex: unavailable (${u.codex.error})`);
       else if (u.codex) console.log(`codex (${u.codex.plan ?? '?'}): ${u.codex.windows.map(fmt).join(', ')}${u.codex.byModel.length ? '\n  ' + u.codex.byModel.map((m) => `${m.name}: ${m.usedPercent ?? '?'}%`).join('\n  ') : ''}`);
+      return;
+    }
+    case 'lanes': {
+      // What kind:"lanes" shows, for an operator: each lane's state and what runs on it host-wide;
+      // `clear [harness|model]` lifts a cooldown (a quota that was topped up).
+      const { values, positionals } = parseArgs({ args: rest, options: { json: { type: 'boolean' } }, allowPositionals: true });
+      const { laneView, listCooldowns, clearCooldowns, lanesPath } = await import(mod('src', 'lanes.mjs'));
+      if (positionals[0] === 'clear') {
+        const n = clearCooldowns(positionals[1] ?? null);
+        console.log(`${n} cooldown${n === 1 ? '' : 's'} cleared${positionals[1] ? ` for ${positionals[1]}` : ''}.`);
+        return;
+      }
+      if (positionals.length) throw new Error('magi lanes takes no argument, or "clear [harness|model]".');
+      const view = laneView();
+      const cooldowns = listCooldowns();
+      if (values.json) { console.log(JSON.stringify({ lanes: view, cooldowns })); return; }
+      if (!view.length) console.log(`No lanes are configured (${lanesPath()}).`);
+      for (const l of view) console.log(`${l.name.padEnd(14)} ${l.harness.padEnd(6)} ${(l.model ?? '(default)').padEnd(34)} ${l.stateText.padEnd(32)} ${l.inFlight} running${l.queued ? `, ${l.queued} queued` : ''}${l.concurrency ? ` of ${l.concurrency}` : ''}${l.onRequest ? '  [on request]' : ''}${l.fallback.length ? `  then ${l.fallback.join(' > ')}` : ''}`);
+      for (const c of cooldowns) console.log(`cooldown ${c.key} until ${new Date(c.until).toISOString().slice(0, 16)}Z (${c.source}): ${c.reason}`);
       return;
     }
     case 'memory': {
@@ -386,6 +434,12 @@ async function main() {
     }
     // The remote end of a headless worker on another machine; run by the
     // orchestrator's server over ssh, never by hand (src/remote-worker.mjs).
+    // The read-only file tools of a worker without commands (src/worker-files.mjs); started by Codex, not by hand.
+    case 'worker-files': {
+      const { serveWorkerFiles } = await import(mod('src', 'worker-files.mjs'));
+      await serveWorkerFiles();
+      return;
+    }
     case 'worker': {
       const { worker } = await import(mod('src', 'remote-worker.mjs'));
       await worker(rest[0], rest[1]);
@@ -433,7 +487,71 @@ async function main() {
     case 'sweep': {
       const { sweep } = await import(mod('src', 'state.mjs'));
       await sweep();
-      console.log('Maintained stale usage, read notices, queue receipts, dead workers/waiters/frames and seven-day spills. Attempted summary-before-trim retention for closed-card exchanges older than 30 days; metadata and verdicts retained. RETENTION_FAILED warnings identify deferred work.');
+      // Rounds whose Magi server died without its exit hook (SIGKILL): closed INTERRUPTED, and the hook hears them.
+      const { reapOrphans } = await import(mod('src', 'slots.mjs'));
+      const orphans = reapOrphans();
+      console.log(`Maintained stale usage, read notices, queue receipts, dead workers/waiters/frames and seven-day spills${orphans.length ? `; closed ${orphans.length} round(s) whose Magi server had died (INTERRUPTED)` : ''}. Attempted summary-before-trim retention for closed-card exchanges older than 30 days; metadata and verdicts retained. RETENTION_FAILED warnings identify deferred work.`);
+      return;
+    }
+    case 'fleet': {
+      // `fleet status` asks every host in remotes.json for its `fleet report` over ssh and joins the
+      // answers into one document; `fleet report` is that per-host answer, read only, for the ssh call.
+      const { values, positionals } = parseArgs({ args: rest, options: { json: { type: 'boolean' }, host: { type: 'string' }, local: { type: 'boolean' }, home: { type: 'string' }, 'timeout-ms': { type: 'string' } }, allowPositionals: true });
+      const [action] = positionals;
+      if (!['status', 'report'].includes(action) || positionals.length !== 1) throw new Error('usage: magi fleet status [--json] [--host a,b] [--local] [--timeout-ms n]  |  magi fleet report --json [--home <dir>]');
+      if (values.home) process.env.MAGI_HOME = values.home;
+      const { fleetStatus, hostReport, renderFleet } = await import(mod('src', 'fleet-status.mjs'));
+      if (action === 'report') { console.log(JSON.stringify(hostReport())); return; }
+      const timeoutMs = values['timeout-ms'] ? Number(values['timeout-ms']) : undefined;
+      if (timeoutMs !== undefined && !(timeoutMs > 0)) throw new Error('--timeout-ms must be a positive number of milliseconds.');
+      const doc = await fleetStatus({ hosts: values.host ? values.host.split(',').map((h) => h.trim()).filter(Boolean) : null, local: values.local, ...(timeoutMs ? { timeoutMs } : {}) });
+      console.log(values.json ? JSON.stringify(doc) : renderFleet(doc));
+      return;
+    }
+    case 'deploy-check': {
+      // Do the Magi copies on the hosts match this checkout? Reads and prints; copies nothing.
+      const { values } = parseArgs({ args: rest, options: { json: { type: 'boolean' }, host: { type: 'string' }, root: { type: 'string' }, 'root-on': { type: 'string', multiple: true }, 'timeout-ms': { type: 'string' } } });
+      const { deployCheck, renderDeployCheck } = await import(mod('src', 'deploy-check.mjs'));
+      const rootOn = Object.fromEntries((values['root-on'] ?? []).map((s) => { const i = s.indexOf('='); if (i < 1) throw new Error('--root-on takes <host>=<directory on that host>.'); return [s.slice(0, i), s.slice(i + 1)]; }));
+      const r = await deployCheck({ hosts: values.host ? values.host.split(',').map((h) => h.trim()).filter(Boolean) : null, rootOn, ...(values.root ? { root: values.root } : {}), ...(values['timeout-ms'] ? { timeoutMs: Number(values['timeout-ms']) } : {}) });
+      console.log(values.json ? JSON.stringify(r) : renderDeployCheck(r));
+      // Drift is a result, not an error, but a script can tell: 1 drift, 3 a host could not be checked.
+      process.exitCode = r.drift ? 1 : r.unchecked ? 3 : 0;
+      return;
+    }
+    case 'queue': {
+      const { queueRows, moveToFront, requestMove } = await import(mod('src', 'slots.mjs'));
+      const [verb, taskId, host] = rest.filter((x) => !x.startsWith('--'));
+      if (verb === 'first' || verb === 'move') {
+        if (!taskId) throw new Error(`magi queue ${verb} needs a task id; magi queue lists them.`);
+        const { readTask } = await import(mod('src', 'state.mjs'));
+        const notQueued = () => {
+          const r = readTask(taskId)?.rounds.at(-1);
+          return new Error(!r ? `No card ${taskId} on this host.` : `${taskId} has no queued run: ${r.replied ? 'it has answered' : r.closedAt ? 'its round is closed' : 'it is already running, or is with a live session'}.`);
+        };
+        if (verb === 'move') {
+          const { remoteConfig, readRemotes } = await import(mod('src', 'remote.mjs'));
+          if (!host) throw new Error(`magi queue move needs a host: ${Object.keys(readRemotes()).join(', ') || 'none is configured in remotes.json'}.`);
+          remoteConfig(host);
+          const asked = requestMove(taskId, host);
+          if (!asked.record) throw notQueued();
+          if (!asked.ok) throw new Error(`${taskId} cannot be moved: ${asked.reason}.`);
+          const writes = readTask(taskId)?.allowWrites;
+          console.log(`${taskId} goes to ${host} as soon as its server looks (about a second), and starts when ${host} has room.${writes ? ` Its edits come back as branch magi/${taskId}, not in the folder here.` : ''} It runs no shell commands there.`);
+          return;
+        }
+        if (!moveToFront(taskId)) throw notQueued();
+        console.log(`${taskId} is next: it starts when a slot it needs frees.`);
+        return;
+      }
+      if (verb) throw new Error(`magi queue takes no argument, first <task_id>, or move <task_id> <host>; got "${verb}".`);
+      const rows = queueRows();
+      if (rest.includes('--json')) { console.log(JSON.stringify(rows, null, 2)); return; }
+      if (!rows.length) { console.log('No worker is running or queued on this host.'); return; }
+      const age = (t) => `${Math.max(0, Math.round((Date.now() - (t ?? Date.now())) / 60000))} min`;
+      let n = 0;
+      for (const r of rows) console.log(`${r.state === 'running' ? 'running' : `queued ${++n}`}`.padEnd(11) + `${r.taskId}  ${r.harness ?? '?'}${r.model ? ` ${r.model}` : ''}${r.lane ? ` (lane ${r.lane})` : ''}  ${age(r.state === 'running' ? r.startedAt : r.queuedAt)}  [${r.pools.join(', ')}]${r.ref ? `  ${r.ref}` : ''}`);
+      if (n > 1) console.log('\nmagi queue first <task_id> moves one to the front; magi queue move <task_id> <host> sends one to another machine.');
       return;
     }
     case 'queue-clean': {
@@ -538,7 +656,8 @@ async function main() {
     }
     case 'diff-hash': {
       const { repoSnapshot } = await import(mod('src', 'protocol.mjs'));
-      const snap = repoSnapshot(process.cwd(), rest[0] ?? 'worktree');
+      const snap = await repoSnapshot(process.cwd(), rest[0] ?? 'worktree');
+      if (snap.note) console.error(`note: ${snap.note}`);
       if (!snap.diffSha256) {
         console.error('No diff (not a git repository, or the range is empty).');
         process.exit(1);

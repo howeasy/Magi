@@ -354,6 +354,10 @@ test('the Codex app-server session declines server requests, steers a note into 
   assert.equal(stopped, false, 'the server is stopped only once the thread is unsubscribed');
   c.answer('thread/unsubscribe', { status: 'unsubscribed' });
   await tick();
+  assert.equal(stopped, false);
+  assert.deepEqual(c.request('thread/archive').params, { threadId: 't1' }, 'a finished worker leaves the thread list');
+  c.answer('thread/archive', {});
+  await tick();
   assert.equal(stopped, true);
   assert.deepEqual(c.receipts, [[note.id, 'queued_unread'], [note.id, 'received_mid_turn']]);
   // `codex exec --json` on the same run (codex-cli 0.153.4, the fixture the
@@ -370,6 +374,9 @@ test('a Codex steer that loses the race with the end of the turn is WORKER_FINIS
   c.answer('initialize', {});
   await tick();
   assert.equal(c.request('thread/start'), undefined);
+  assert.equal(c.request('thread/resume'), undefined, 'an archived thread cannot be resumed, so it is brought back first');
+  c.session.line({ id: c.request('thread/unarchive').id, error: { code: -32600, message: 'not archived' } });
+  await tick();
   assert.deepEqual(c.request('thread/resume').params, { threadId: 'old', cwd: 'E:/r', approvalPolicy: 'never', sandbox: 'workspace-write' });
   c.answer('thread/resume', { thread: { id: 'old' } });
   await tick();
@@ -388,7 +395,10 @@ test('a Codex steer that loses the race with the end of the turn is WORKER_FINIS
   assert.equal(c.stops.length, 1);
   assert.deepEqual(c.receipts, []);
   assert.deepEqual(c.session.result(), { message: 'resumed answer', sessionId: 'old', errors: [], usage: { costUsd: null, inputTokens: 3000, cachedInputTokens: 2000, outputTokens: 20 } });
-  c.session.close(); // the exit: the unanswered thread/unsubscribe is released
+  c.answer('thread/unsubscribe', {});
+  await tick();
+  assert.equal(c.request('thread/archive'), undefined, 'a thread that was listed when we resumed it stays listed');
+  c.session.close(); // the exit: anything unanswered is released
 });
 
 async function openTurn(c, turnId = 'turn-1') {

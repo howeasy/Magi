@@ -306,3 +306,11 @@ test('omp delivery embeds independent full UUID markers for each write', async (
   }
   assert.notEqual(markers[0], markers[1]);
 });
+
+test('Claude: a refresh at timeout 0 reads a record that crosses the first chunk', async (t) => {
+  const { transcriptPath } = fixture(t);
+  const record = peerUser();
+  record.padding = 'x'.repeat(40 * 1024);
+  writeFileSync(transcriptPath, jsonl({ type: 'assistant', message: { content: 'y'.repeat(12 * 1024) } }, record));
+  assert.equal(await confirmClaude({ transcriptPath, marker, timeoutMs: 0 }), 'received');
+});

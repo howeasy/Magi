@@ -241,11 +241,11 @@ export async function worker(harness, raw) {
       const rel = String(o.workspace.rel ?? '');
       if (rel && (isAbsolute(rel) || rel.split(/[\\/]/).includes('..'))) throw failure('BAD_REQUEST', `the worker's directory ${rel} is not inside its copy`);
       cwd = rel ? join(work, rel) : work;
-    }
+    } else if (o.cwd && !existsSync(o.cwd)) throw failure('BAD_REQUEST', `there is no folder ${o.cwd} on this machine`);
     if (adapter.advisor) overlay = await adapter.advisor.overlay(o.advisorModel ?? null, { cwd });
-    const args = adapter.headless.args({ allowWrites: Boolean(o.allowWrites), allowCommands: false, resumeThreadId: o.resumeThreadId ?? undefined, cwd, model: o.model ?? undefined, advisor: Boolean(o.advisorModel && adapter.advisor), advisorConfig: overlay?.path });
+    const args = adapter.headless.args({ allowWrites: Boolean(o.allowWrites), allowCommands: false, withholdCommands: Boolean(o.withholdCommands), resumeThreadId: o.resumeThreadId ?? undefined, cwd, model: o.model ?? undefined, advisor: Boolean(o.advisorModel && adapter.advisor), advisorConfig: overlay?.path });
     child = spawnCli(adapter.headless.bin, args, { cwd, env: { ...process.env, PEER_DEPTH: '1', PEER_ROLE: 'peer' }, stdio: ['pipe', 'pipe', 'pipe'], detached: !isWin });
-    hello({ ok: true, harness, cwd, pid: child.pid });
+    hello({ ok: true, harness, cwd, pid: child.pid, ...(o.withholdCommands ? { commandsWithheld: true } : {}) });
   } catch (e) {
     try { overlay?.cleanup(); } catch { /* sweep */ }
     hello({ ok: false, code: e.code ?? 'REMOTE_FAILED', message: String(e.message) });
@@ -541,7 +541,9 @@ export async function relay(raw) {
     },
   };
 
-  out({ type: 'magi_relay', protocol: REMOTE_PROTOCOL, ok: true });
+  // `heartbeat`: this relay answers the owner's pings and ends when they stop.
+  // An owner that announced no `heartbeatMs` (an older Magi) is never timed out.
+  out({ type: 'magi_relay', protocol: REMOTE_PROTOCOL, ok: true, heartbeat: true });
   const owner = { pid: process.pid };
   // The outbox is written by this machine's own Magi servers, so it is read
   // here by poll, at the frames inbox's rate.
@@ -551,7 +553,21 @@ export async function relay(raw) {
   }, 750);
   let buf = '';
   process.stdin.setEncoding('utf8');
+  // A connection that died without a close (a laptop that slept, a network that
+  // dropped) leaves this process reading a pipe nobody writes to; sshd may not
+  // notice for a day. The owner pings every `heartbeatMs`; four silent beats end it.
+  const heartbeatMs = Number.isFinite(o.heartbeatMs) && o.heartbeatMs >= 100 ? o.heartbeatMs : null;
+  let heard = Date.now();
+  if (heartbeatMs) {
+    setInterval(() => {
+      if (Date.now() - heard <= heartbeatMs * 4) return;
+      console.error(`magi relay: no word from ${o.as} for ${Math.round((Date.now() - heard) / 1000)} s; its owner is gone, exiting.`);
+      clearInterval(poll);
+      process.exit(0);
+    }, Math.max(50, heartbeatMs / 2)).unref();
+  }
   process.stdin.on('data', (chunk) => {
+    heard = Date.now();
     buf += chunk;
     let i;
     while ((i = buf.indexOf('\n')) >= 0) {
@@ -560,6 +576,7 @@ export async function relay(raw) {
       if (!line.trim()) continue;
       let m;
       try { m = JSON.parse(line); } catch { continue; }
+      if (m?.op === 'ping') { out({ pong: Date.now() }); continue; }
       const op = ops[m?.op];
       Promise.resolve()
         .then(() => (op ? op(m) : Promise.reject(failure('BAD_REQUEST', `no relay operation "${m?.op}"`))))

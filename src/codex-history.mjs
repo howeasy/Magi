@@ -89,9 +89,32 @@ export async function codexTurnState(threadId) {
 // `\\?\UNC\host\share`); everything else here compares the plain form.
 const plainPath = (p) => (typeof p === 'string' ? p.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '') : null);
 
+// The threads a headless Magi worker ran in. thread/list cannot tell them from
+// a person's: since Codex 0.160 an app-server client's thread is stored with
+// source 'vscode', and the thread_source it was started with (codex-launch.mjs,
+// THREAD_SOURCE) stays in this database and comes back null over the API
+// (0.174.0). A request sent to one is never read, because no process holds it:
+// nine of nine were lost that way before this filter (2026-12-09..26).
+// Empty when the database or the column is not there.
+export async function codexWorkerThreads() {
+  const s = await lib();
+  const path = join(codexHome(), 'state_5.sqlite');
+  if (!s || !existsSync(path)) return new Set();
+  let db;
+  try {
+    db = new s.DatabaseSync(path, { readOnly: true });
+    return new Set(db.prepare("select id from threads where thread_source = 'exec'").all().map((r) => r.id));
+  } catch {
+    return new Set();
+  } finally {
+    try { db?.close(); } catch { /* already closed */ }
+  }
+}
+
 // The threads thread/list returns by default, read from Codex's own state
 // database without an app-server: not archived, from an interactive source
-// (cli, vscode; `exec` rows are headless runs, subagents belong to a parent),
+// (cli, vscode; `exec` rows are headless runs, by source or, for a worker on an
+// app-server, by thread_source; subagents belong to a parent),
 // most recent first, with each one's turn state. `open` is set when
 // thread-writer-locks/<id>.lock exists, which on desktop 26.930.7945.0 held
 // exactly the threads the desktop had open (and their subagents): an
@@ -106,7 +129,7 @@ export async function codexPresence({ limit = 40, now = Date.now() } = {}) {
   try {
     state = new s.DatabaseSync(statePath, { readOnly: true });
     const threads = state
-      .prepare("select id, name, cwd, preview, git_branch, model, agent_nickname, agent_role, recency_at from threads where archived = 0 and source in ('cli', 'vscode') order by recency_at desc limit ?")
+      .prepare("select id, name, cwd, preview, git_branch, model, agent_nickname, agent_role, recency_at from threads where archived = 0 and source in ('cli', 'vscode') and coalesce(thread_source, '') <> 'exec' order by recency_at desc limit ?")
       .all(limit);
     history = new s.DatabaseSync(historyPath(), { readOnly: true });
     const turn = history.prepare(TURN_SQL);

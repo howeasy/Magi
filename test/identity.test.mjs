@@ -191,13 +191,13 @@ test('the peer listing shows id, purpose, branch and recency, and the id is addr
 
 // --- what the review is pinned to --------------------------------------------------
 
-test('the snapshot identifies the whole worktree, untracked files included', () => {
+test('the snapshot identifies the whole worktree, untracked files included', async () => {
   const dir = initGitRepo(makeWorkspace('snapshot ws'));
-  const before = repoSnapshot(dir, 'worktree');
+  const before = await repoSnapshot(dir, 'worktree');
   assert.match(before.treeSha, /^[0-9a-f]{40}$/);
   assert.equal(before.untracked, 0);
   writeFileSync(join(dir, 'new.txt'), 'untracked\n');
-  const after = repoSnapshot(dir, 'worktree');
+  const after = await repoSnapshot(dir, 'worktree');
   assert.equal(after.diffSha256, before.diffSha256, 'git diff does not see untracked files');
   assert.notEqual(after.treeSha, before.treeSha, 'the tree hash does');
   assert.equal(after.untracked, 1);

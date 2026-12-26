@@ -9,9 +9,11 @@ import { resolveBin, runCli, BridgeError, BINS_FILE } from './exec.mjs';
 import { listClaudeSessions, listCodexThreads, findAppTools } from './transport.mjs';
 import { MAX_TIMEOUT_MS } from './peer.mjs';
 import { readChain, writeChain } from './usage.mjs';
-import { magiHome as magiHomeDir } from './state.mjs';
+import { magiHome as magiHomeDir, listTasks } from './state.mjs';
+import { loadProjects } from './projects.mjs';
 import { redact } from './protocol.mjs';
 import { claudeDialogTimeoutInfo, readClaudeDialogSettings } from './claude-dialog.mjs';
+import { ompMcpShared } from './omp-launch.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = join(ROOT, 'bin', 'magi.mjs');
@@ -33,7 +35,23 @@ const CLI = join(ROOT, 'bin', 'magi.mjs');
 // claude 2.1.310, 2026-10-29: the inbox frame, envelope, gate, registry fields and
 // transcript origin read in its bundle, and the headless stream-json channel run
 // live; a live delivery into a running session was not re-run (docs/transport-recon.md).
-export const VERIFIED_VERSIONS = { claude: '2.1.310', codex: '0.160.1', omp: '18.4.4', claudeApp: '2.110.0.0', codexApp: '26.915.4065.0' };
+// omp 18.22.1, 2026-11-24, Linux: headless `--mode rpc` through the engine (a REVIEW and a
+// DELEGATE with commands: reply, STATUS, model, usage and session id parsed), and a live session with the
+// installed extension: registry row (pid, birth, sessionFile, heartbeat), an inbox frame taken as a user
+// turn, and the session file's receipt (`received`; the first send into a brand-new session reads
+// `queued_unread` for lack of a session-file entry within the confirm budget, then `received` on later ones).
+// NOT re-run on 18.22.1: steer, the advisor, a worker's reply by tool, omp as orchestrator (docs/transport-recon.md).
+// omp 19.2.1, 2026-11-25, four Linux hosts (updated from 18.22.1; the 18.22.1 binary is kept on each host): headless
+// `--mode rpc` through the engine on every host (a DELEGATE with commands under the bwrap wrapper on the deepseek lane and a
+// REVIEW on the sol lane), and on one of them also the sol, gpt-astra and glm lanes, pointer mode, a spent-limit failover to a
+// second lane, and a server SIGTERM mid-run (workers gone within 0.5 s, as on 18.22.1): reply, STATUS and model parsed.
+// NOT re-run on 19.2.1: the live session with the installed extension (registry row, inbox frame, receipts), steer, the
+// advisor, a worker's reply by tool, omp as orchestrator, and the headless token usage figures.
+// claude 2.1.331 and codex 0.174.0, 2026-12-26 (docs/evidence/rea-2026-12-26.md): Claude's inbox frame read in the bundle and
+// its headless channel run; its receipts were read from real Magi deliveries into 2.1.334-2.1.355 sessions;
+// Codex's headless channel, archive and resume run live, its queue receipt observed, on 0.174.0. NOT re-run: the desktop
+// steer channel (codexApp keeps its own pin). omp 19.8.10 ran headless, but steer, the advisor and a live TUI session were not re-run, so its pin stays.
+export const VERIFIED_VERSIONS = { claude: '2.1.331', codex: '0.174.0', omp: '19.2.1', claudeApp: '2.110.0.0', codexApp: '26.915.4065.0' };
 
 // The desktop apps, two facts each: the installed version where the OS
 // records one, and whether a handler for the app's URL scheme is
@@ -839,6 +857,21 @@ export async function doctorReport() {
     const why = !existsSync(value) ? 'does not exist' : `is under ${root}, a per-shell folder deleted when its shell exits`;
     line(false, `${key} in ${where} is ${value}, which ${why}. Close the harnesses, run "magi install" (it records the file behind a per-shell link), then restart them.`);
   }
+  try {
+    const n = Object.keys(loadProjects()).length;
+    if (n) line(true, `project defaults: ${n} in projects.json`);
+  } catch (e) { line(false, e.message); }
+  // Routing trusts a private mark to tell a finished worker from a person's
+  // thread. When a Codex update moved it, requests went to workers nobody ran,
+  // and nothing failed: they waited for a reply that could not come (2026-12).
+  if (providers.codex && enabled('codex') && providers.codex.status !== 'down') try {
+    const mine = new Set(listTasks().filter((t) => t.peer === 'codex').flatMap((t) => [t.peerTarget, ...t.rounds.map((r) => r.peerTarget)]).filter((p) => p?.headless && !p.host && p.id).map((p) => p.id));
+    if (mine.size) {
+      const wrong = (await listCodexThreads({ limit: 40 })).filter((t) => mine.has(t.id));
+      if (wrong.length) line(false, `Codex lists ${wrong.length} of Magi's own finished workers as live threads (${wrong[0].id}); a request could be sent to one and never answered. Name the peer on every Codex request until codexWorkerThreads (src/codex-history.mjs) matches this Codex.`);
+      else line(true, 'Codex routing: no finished worker is listed as a live thread');
+    }
+  } catch (e) { warn(`Codex routing not checked: ${e.message}`); }
   if (pinned.length && !stale.length) line(true, `configured CLI paths: ${pinned.length}, all present and outside per-shell folders`);
   try {
     const { filesEnabled } = await import('./artifacts.mjs');
@@ -944,6 +977,9 @@ export async function doctorReport() {
       if (!missing.length) line(!slow.length, `omp entries disable the 30s MCP timeout${slow.length ? ` (${slow.join(', ')} would abort a blocking review; re-run install --omp)` : ''}`);
     }
     line(existsSync(join(home, 'extensions', 'magi', 'index.js')), `omp inbox extension installed (${join(home, 'extensions', 'magi', 'index.js')})`);
+    // omp 19 hosts MCP servers in its daemon; an omp session that consults a peer through Magi is
+    // then refused AMBIGUOUS_ORIGIN (OMP_ORIGIN_HINT in peer.mjs). Claude and Codex callers are not affected.
+    if (await ompMcpShared() === true) rows.push({ level: 'warn', text: 'omp mcp.shared is true: an omp session that consults a peer through Magi is refused AMBIGUOUS_ORIGIN, because omp hosts MCP servers in its daemon. Run `omp config set mcp.shared false` and restart omp sessions.' });
     line(existsSync(join(home, 'skills', 'peer-omp', 'SKILL.md')), 'peer-omp skill installed for omp (re-run "magi install --omp" if not)');
     const { listAgentSessions } = await import('./transport.mjs');
     const omps = listAgentSessions('omp');

@@ -12,7 +12,7 @@ import { ompPermissionClass } from './omp-launch.mjs';
 import { tailLines, headLines, titleFrom, lastRecordAt } from './session-tail.mjs';
 import { processStartedAt } from '../omp/process-identity.js';
 import { deliveryCursor } from './delivery-confirm.mjs';
-import { codexThreadCursor } from './codex-history.mjs';
+import { codexThreadCursor, codexWorkerThreads } from './codex-history.mjs';
 import { steerLocalDaemon } from './codex-daemon-proxy.mjs';
 import { statement, transaction, removeRecord } from './store.mjs';
 import { redact } from './protocol.mjs';
@@ -724,13 +724,30 @@ export async function appServer(calls, { timeoutMs = 60000 } = {}) {
   return results;
 }
 
+// ponytail: how far back a listing looks for `limit` sessions once workers'
+// threads are left out. excludedThreadIds would do it in one call, but takes
+// 100 ids and a busy host has hundreds of workers.
+const THREAD_PAGE = 100;
+const THREAD_PAGES = 20;
+
+/** The threads a person could be in, newest first: finished headless workers are never among them. */
 export async function listCodexThreads({ cwd, limit = 40 } = {}) {
-  const params = { limit, archived: false };
-  if (cwd) params.cwd = cwd;
-  const [res] = await appServer([{ method: 'thread/list', params }]);
-  if (res?.error) throw Object.assign(new Error(JSON.stringify(res.error)), { code: 'APPSERVER_ERROR' });
-  const data = res?.result?.data ?? [];
+  const workers = await codexWorkerThreads();
+  const data = [];
+  const cursors = new Set();
+  let cursor = null;
+  for (let page = 0; page < THREAD_PAGES && data.length < limit; page++) {
+    // useStateDbOnly: without it each page re-reads rollout files (700 threads: 5.1 s against 0.2 s, 0.174.0).
+    const params = { limit: workers.size ? THREAD_PAGE : limit, archived: false, useStateDbOnly: true, ...(cwd ? { cwd } : {}), ...(cursor ? { cursor } : {}) };
+    const [res] = await appServer([{ method: 'thread/list', params }]);
+    if (res?.error) throw Object.assign(new Error(JSON.stringify(res.error)), { code: 'APPSERVER_ERROR' });
+    data.push(...(res?.result?.data ?? []).filter((t) => t.threadSource !== 'exec' && !workers.has(t.id)));
+    cursor = res?.result?.nextCursor ?? null;
+    if (!cursor || cursors.has(cursor)) break;
+    cursors.add(cursor);
+  }
   return data
+    .slice(0, limit)
     .map((t) => ({
       agent: 'codex',
       id: t.id,
@@ -1460,19 +1477,42 @@ export async function deliverReplyToOrigin({ text, task, sender, steer = false }
 // only for sections that actually exist. `-c mcp_servers={}` does not help: it
 // merges too, and leaves every server enabled.
 // `claude` is the pre-rename server name, kept for configs that still have it.
-export function codexDisableBridgeFlags(serverNames = ['magi', 'magi-omp', 'claude']) {
-  const path = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml');
+export function codexDisableBridgeFlags(serverNames = CODEX_BRIDGES) {
+  const present = codexMcpServers();
+  return serverNames.filter((name) => present.includes(name)).flatMap((name) => ['-c', `mcp_servers.${name}.enabled=false`]);
+}
+const CODEX_BRIDGES = ['magi', 'magi-omp', 'claude'];
+
+// The MCP servers the user's config.toml defines, by table header (a server
+// known only by a subtable, [mcp_servers.x.env], counts too). Codex allows only
+// letters, digits, _ and - in a name.
+// ponytail: `[mcp_servers]` with inline tables, and a trusted project's own
+// .codex/config.toml, are not read; `codex mcp list --json` would see both, at a
+// process per launch.
+function codexMcpServers() {
   let text;
   try {
-    text = readFileSync(path, 'utf-8');
+    text = readFileSync(join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml'), 'utf-8');
   } catch {
     return [];
   }
-  const flags = [];
-  for (const name of serverNames) {
-    if (new RegExp(`^\\s*\\[mcp_servers\\.${name}\\]`, 'm').test(text)) {
-      flags.push('-c', `mcp_servers.${name}.enabled=false`);
-    }
-  }
-  return flags;
+  return [...new Set([...text.matchAll(/^\s*\[\s*mcp_servers\s*\.\s*["']?([A-Za-z0-9_-]+)["']?\s*[\].]/gm)].map((m) => m[1]))];
+}
+
+/**
+ * Flags that leave a headless Codex worker its own tools and nothing of the
+ * user's: no MCP server, no app connector, no plugin. They run outside the
+ * sandbox, so with them a read-only reviewer could still run a command (through
+ * a REPL server), use a connected account or spend from a saved card; one was
+ * found holding 360 tools (0.174.0, 2026-12-26). The headless Claude peer has
+ * been held to the same rule from the start.
+ * MAGI_CODEX_KEEP_MCP is the operator's exception: a comma-separated list of
+ * server names, plus `apps` and `plugins`. The bridge itself is never kept.
+ */
+export function codexIsolationFlags({ keep = (process.env.MAGI_CODEX_KEEP_MCP ?? '').split(',').map((s) => s.trim()).filter(Boolean) } = {}) {
+  const off = codexMcpServers().filter((name) => CODEX_BRIDGES.includes(name) || !keep.includes(name));
+  return [
+    ...off.flatMap((name) => ['-c', `mcp_servers.${name}.enabled=false`]),
+    ...['apps', 'plugins'].filter((f) => !keep.includes(f)).flatMap((f) => ['-c', `features.${f}=false`]),
+  ];
 }

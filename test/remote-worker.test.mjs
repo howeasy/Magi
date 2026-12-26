@@ -97,13 +97,13 @@ test('the remote command is quoted for its shell and carries the payload as base
 
 test('the snapshot holds tracked and untracked changes without touching the index, HEAD or the stash', () => isolated(async ({ repo }) => {
   const head = git(repo, 'rev-parse', 'HEAD');
-  assert.equal(snapshotCommit(repo).commit, head, 'a clean tree is HEAD itself');
+  assert.equal((await snapshotCommit(repo)).commit, head, 'a clean tree is HEAD itself');
   writeFileSync(join(repo, 'a.txt'), 'changed\n');
   writeFileSync(join(repo, 'new.txt'), 'untracked\n');
   writeFileSync(join(repo, '.gitignore'), 'ignored.txt\n');
   writeFileSync(join(repo, 'ignored.txt'), 'never sent\n');
   const status = git(repo, 'status', '--porcelain');
-  const snap = snapshotCommit(repo);
+  const snap = await snapshotCommit(repo);
   assert.notEqual(snap.commit, head);
   assert.equal(git(repo, 'rev-parse', `${snap.commit}^`), head);
   assert.equal(git(repo, 'show', `${snap.commit}:a.txt`), 'changed');
@@ -112,7 +112,18 @@ test('the snapshot holds tracked and untracked changes without touching the inde
   assert.equal(git(repo, 'rev-parse', 'HEAD'), head);
   assert.equal(git(repo, 'status', '--porcelain'), status, 'the index and working tree are as they were');
   assert.equal(git(repo, 'stash', 'list'), '');
-  assert.throws(() => snapshotCommit(makeWorkspace('not a repo')), (e) => e.code === 'REMOTE_NEEDS_GIT');
+  await assert.rejects(snapshotCommit(makeWorkspace('not a repo')), (e) => e.code === 'REMOTE_NEEDS_GIT');
+}));
+
+test('copying a dirty tree runs none of the repository\'s hooks and leaves nothing in its object store', { timeout: 90000 }, () => isolated(async ({ repo }) => {
+  writeFileSync(join(repo, '.git', 'hooks', 'pre-push'), '#!/bin/sh\necho refused >&2\nexit 1\n', { mode: 0o755 });
+  writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+  const before = git(repo, 'count-objects');
+  const { engine } = launcher();
+  const res = await engine.handleRequest({ task: 'Review the change', mode: 'REVIEW', workingDirectory: repo, host: 'testhost', wait: true });
+  assert.equal(res.isError, undefined, textOf(res));
+  assert.match(textOf(res), /HEAD plus uncommitted changes/);
+  assert.equal(git(repo, 'count-objects'), before);
 }));
 
 test('a remote DELEGATE runs there on a copy of this tree and its edits come back as branch magi/<taskId>', { timeout: 90000 }, () => isolated(async ({ repo, logFile, remoteHome, sshLog }) => {
