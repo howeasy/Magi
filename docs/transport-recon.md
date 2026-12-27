@@ -41,11 +41,14 @@ Windows 11 unless a line says otherwise.
 
 | Key | Covers | Evidence recorded below |
 |---|---|---|
-| `claude` | inbox frame, envelope and gate; session registry fields; transcript delivery signals; headless `stream-json` | frame and envelope worked out on 2.1.260 and 2.1.263 (2026-09-08); delivery signals on 2.1.290 (2026-10-06); headless channel on 2.1.290 (2026-10-08); **2.1.310 (2026-10-29)**: inbox frame, envelope, gate reasons, registry fields, key-file name and transcript `origin` read in the bundle ([rea-claude-teams-2026-10-29.md](evidence/rea-claude-teams-2026-10-29.md)), and the headless stream-json channel run live through `PEER_E2E=1` (a real Claude answered with a session id and a parsed `STATUS`). **Not re-run on 2.1.310:** a live delivery into a running session and its transcript receipt. |
-| `codex` | `codex queue` and its receipts; app-server `thread/list`; `thread_history_1.sqlite` and `state_5.sqlite` columns; steer receipts; the headless app-server | 0.153.4 (2026-09-08); 0.155.1 (2026-09-22); 0.160.1 (2026-10-06 to 2026-10-08); steer through the local daemon and its client-id receipt on 0.163.0 with daemon 0.161.0 (2026-10-18), the pin left where the rest was checked |
-| `omp` | extension events and registry contract; `sendUserMessage` receipt; headless `--mode rpc` | 18.1.19 (first extension check); 18.4.4 (2026-10-05 to 2026-10-08) |
+| `claude` | inbox frame, envelope and gate; session registry fields; transcript delivery signals; headless `stream-json` | frame and envelope worked out on 2.1.260 and 2.1.263 (2026-09-08); delivery signals on 2.1.290 (2026-10-06); headless channel on 2.1.290 (2026-10-08); **2.1.310 (2026-10-29)**: inbox frame, envelope, gate reasons, registry fields, key-file name and transcript `origin` read in the bundle ([rea-claude-teams-2026-10-29.md](evidence/rea-claude-teams-2026-10-29.md)), and the headless stream-json channel run live through `PEER_E2E=1` (a real Claude answered with a session id and a parsed `STATUS`). **Not re-run on 2.1.310:** a live delivery into a running session and its transcript receipt. **2.1.331 (2026-12-26)**: frame, gate, registry and key files read in the bundle; headless stream-json run live, a background subagent included; `received` and `received_mid_turn` read from real Magi deliveries into sessions on 2.1.334 to 2.1.355 ([rea-2026-12-26.md](evidence/rea-2026-12-26.md)) |
+| `codex` | `codex queue` and its receipts; app-server `thread/list`; `thread_history_1.sqlite` and `state_5.sqlite` columns; steer receipts; the headless app-server | 0.153.4 (2026-09-08); 0.155.1 (2026-09-22); 0.160.1 (2026-10-06 to 2026-10-08); steer through the local daemon and its client-id receipt on 0.163.0 with daemon 0.161.0 (2026-10-18), the pin left where the rest was checked; **0.174.0 (2026-12-26)**: headless request, steer, archive and resume run, `codex queue` receipt observed, database columns read ([rea-2026-12-26.md](evidence/rea-2026-12-26.md)); the shared daemon was not running |
+| `omp` | extension events and registry contract; `sendUserMessage` receipt; headless `--mode rpc` | 18.1.19 (first extension check); 18.4.4 (2026-10-05 to 2026-10-08); **18.22.1 (2026-11-24)**: headless rpc REVIEW and DELEGATE through the engine, extension registration, inbox delivery and the session-file receipt, run; steer, the advisor and a worker's reply by tool were not re-run (see below); **19.8.10 (2026-12-26)**, the pin left where a live session was checked: headless rpc on Windows, a note taken mid-turn, and the advisor with its transcript, reviews done and reviews failed |
 | `claudeApp` | `claude://` routes; registry `entrypoint: "claude-desktop"` | 2.110.0.0 with CLI 2.1.271 (2026-09-16) |
 | `codexApp` | `codex://` routes; the desktop steer channel | 26.908.9136.0 (2026-09-16); 26.915.4065.0 (2026-09-22). Desktop 26.930.7945.0 appears in the 2026-10-08 research; the pin stays at the version its routes were checked on |
+
+**omp 18.22.1, 2026-11-24** (Ubuntu, node 24.22.1; the installed Magi extension from the host's 2026-11-15 copy, a throwaway copy of this branch's `src/` for the engine). Headless: `makeServerEngine` with the omp adapter, `delivery:"headless"`, `wait:true`, the omp default model, under the bubblewrap wrapper. A `REVIEW` returned a reply with `STATUS: RESOLVED`, the model `opencode-go/deepseek-v4.1-flash`, 14,704 input and 1,063 output tokens; a `DELEGATE` with `allowCommands` wrote a file, ran `cargo build`, and replied with its STATUS line (74,209 / 5,028 tokens). No parser or launch-flag change was needed: `--mode rpc --no-ui --no-extensions --no-skills`, `--approval-mode yolo`, `--model` and the `prompt_result` / `message_end` frames read as `src/omp-launch.mjs` expects. Live: an interactive `omp` 18.22.1 in tmux with the installed extension registered a row (`pid`, `processStartedAt`, `sessionFile`, `heartbeat: true`); `magi send` into it was taken as a user turn and the model answered; the session file carried the `magi-delivery:` marker. The first send into a session with no turn yet returned `queued_unread` (no session-file entry inside the 3 s confirm budget) and the next two `received`, the receipt the doc names. omp 18.22.1 prints a one-time "Setup step 1 of 1" screen on first interactive start (skipped with Escape; it changed `setupVersion` in `~/.omp/agent/config.yml` from 2 to 3 on the host, restored afterwards); it does not affect headless runs.
+
 
 To move a pin:
 
@@ -388,7 +391,7 @@ after each chunk. Truncation does not rewind the cursor into older evidence.
 |---|---|
 | `received` | A `type:"user"` record with `origin.kind:"peer"` and the marker in its content. |
 | `received_mid_turn` | A `queue-operation`, `operation:"remove"`, `reason:"absorbed_mid_turn"` matched by content, or joined by `commandUuid` / `deliveryId` to a matching enqueue or peer `queued_command` attachment (`delivery_id`). |
-| `queued_unread` | A matching enqueue was observed, without a matching consumption record before the deadline. |
+| `queued_unread` | A matching enqueue was observed, without a matching consumption record before the deadline. Since about 2.1.304 most enqueue records carry neither content nor an id, so a message waiting for a busy Claude reads `unconfirmed` until it is taken; the server looks again after 30 s, 3 min and 15 min and records what it finds. |
 | `unconfirmed` | No matching signal was readable before the deadline. A successful socket write alone is not receipt. |
 
 A queued attachment alone, an unrelated removal, or ordinary user text is not
@@ -440,6 +443,19 @@ beside it, into `~/.omp/agent/extensions/magi/`. Being a copy, a fix is live onl
 in architecture.md, "A harness that is neither Claude nor Codex"; this
 section is what to check when it stops working. Pinned as
 `VERIFIED_VERSIONS.omp`.
+
+**omp 19 daemon-hosted MCP servers (2026-11-25, omp 19.2.1).** omp hosts every
+MCP server in a per-user daemon (`omp ps`; docs `mcp-runtime-lifecycle`,
+`mcp-config`). A handshake-era server such as Magi's gets one process per
+session, but it is the daemon's child, so `ownAgentSession` (the server's
+parent pid and ancestors against the registry) finds no session and the
+request ends `AMBIGUOUS_ORIGIN`. Checked: an isolated omp, one `magi-omp`
+server, a headless `omp_peer` REVIEW from `omp -p`. With `mcp.shared` on it was
+refused; with `mcp.shared` off it ran. The daemon's unit key carries a manager
+instance id, not the session id, so the session cannot be derived from
+`omp ps`. A fix that needs no setting: the extension's `tool_call` handler may
+revise a call's input and knows the session id, so it could stamp `omp_peer`
+calls with it; not built.
 
 ### What the extension relies on
 
@@ -1076,7 +1092,13 @@ Run on **omp 18.10.4** (2026-10-14), real binary, the launch above plus
 * The run adds `advisor_yielded` to the event stream, and omp writes
   `<session>/__advisor.jsonl` (the advisor's own turns, with its usage). A run
   without the flag has neither. `advisor_cost_changed` appears **with or
-  without** the flag, so it is not evidence the advisor ran.
+  without** the flag, so it is not evidence the advisor ran. On **omp 19.8.10**
+  (2026-12-26) a failed review is one entry there with
+  `message:{role:"assistant", stopReason:"error", errorStatus, errorMessage}`,
+  and nothing on the event stream: with the advisor's account out of credit both
+  live runs answered normally with every review failed. `ompAdvisorTurns`
+  (`src/omp-sessions.mjs`) counts them. On a funded model the same run got 1 blocker
+  and 2 concerns, and the worker rewrote the file the blocker named.
 * A note arrives in the worker's own stream as `{type:"message_end",
   message:{role:"custom", customType:"advisor", display:true, content}}`, so it
   passes Magi's `set_event_filter` (`message_end`). `content` is one or more
@@ -1225,16 +1247,21 @@ turn-completion rule and the looser text match are the response, and that
 completion means the input was taken is an inference from the reply, not an
 observed item.
 
+Settled on 0.174.0 (2026-12-26, [rea-2026-12-26.md](evidence/rea-2026-12-26.md)):
+
+- a steered input is a `userMessage` item whose `clientId` is the id we sent;
+- `threadSource:"exec"` is accepted, stored as `source='vscode'`,
+  `thread_source='exec'`, and `thread/list` lists the thread with
+  `threadSource: null`, so only the database tells it apart;
+- a steer into an ended turn is refused with -32600 `no active turn to steer`;
+- `thread/archive` takes a thread out of the list and makes `codex queue` to it
+  exit 1; `thread/unarchive` brings it back for `thread/resume`, history intact
+  (run live). Unarchiving one that is not archived is an error, which is ignored;
+- a failed turn's `error.codexErrorInfo` names the cause; for a dropped stream
+  only the retried `error` notifications do, and the last says `other`.
+
 Still open, for the next live probe:
 
-- the actual shape of a steered input on the notification stream (run with
-  `MAGI_CODEX_WORKER_TRACE`);
-- whether `threadSource:"exec"` is accepted (a refusal fails every headless
-  run at `thread/start` with `PEER_FAILED`; drop the field then, and the
-  default `appServer` source is still outside `codexPresence`'s `source in
-  ('cli','vscode')`), and what `thread/list`'s default listing makes of the
-  thread either way;
-- the exact error text of a steer into an ended turn;
 - whether `thread/unsubscribe` answers before the rollout is flushed.
 
 ---

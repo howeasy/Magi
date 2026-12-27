@@ -5,6 +5,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync, lstatSyn
 import { homedir, platform } from 'node:os';
 import { join, delimiter, dirname } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { looksLikeSpentLimit, parseReset, stamp } from './quota.mjs';
 
 const isWin = platform() === 'win32';
 
@@ -208,8 +209,20 @@ export function classifyFailure(name, { stderr, exitCode, errors = [] }) {
   const dropped = lines.filter(noise).length;
   const text = [...errors, kept].filter(Boolean).join('; ');
   if (AUTH_RE.test(text)) return authError(name, text);
+  if (looksLikeSpentLimit(text)) return spentError(name, text);
   const none = dropped ? `no error output beyond ${dropped} MCP "failed to connect" warning(s); the cause was not captured, re-run with the harness's own CLI to see it` : 'no stderr output';
   return new BridgeError('PEER_FAILED', `${name} exited with code ${exitCode}: ${text.slice(0, 800) || none}`);
+}
+
+// A spent usage limit, as a failure of its own: it lasts hours to weeks, so the
+// capacity retry never runs and the lane breaker (src/lanes.mjs) can cool the
+// lane until `detail.resetsAt`, the time the text names or null.
+export function spentError(name, text, now = Date.now()) {
+  const { resetsAt } = parseReset(text, now);
+  const snippet = String(text).replace(/\s+/g, ' ').trim().slice(0, 300);
+  return new BridgeError('QUOTA_SPENT',
+    `${name} has spent its usage limit${resetsAt ? ` (it resets ${stamp(resetsAt)})` : ' (no reset time was given)'}: ${snippet}. A retry now only fails again; use another lane or model, or wait.`,
+    { resetsAt, text: snippet });
 }
 
 export const HEARTBEAT_MS = 10000;
@@ -612,6 +625,7 @@ export function claudeResult(v) {
 // consumed (user_message_uuids). The run is done when every uuid sent has been
 // consumed; the reply, usage and session are the last result's. Flags checked
 // on Claude Code 2.1.290 (`claude --help`) and run live on 2.1.310; the frame fields are docs/transport-recon.md's.
+const AGENT_FOLLOWUP_MS = 15_000;
 export function claudeStreamSession({ send, finish, receipt }) {
   const request = randomUUID();
   const sent = new Set([request]);
@@ -623,14 +637,24 @@ export function claudeStreamSession({ send, finish, receipt }) {
   let afterAnswer = false; // the last turn took only own notes, after that answer
   let sessionId = null;
   let finished = false;
+  // A worker that may write can start subagents, which run in the background
+  // and outlive the turn that started them: that turn's result only says they
+  // were launched, and the answer is the result of the turn their end begins
+  // (2.1.331). Nothing else in the background is waited for: a shell may be a dev server.
+  let agents = 0;
+  let awaiting = false; // a turn ended while subagents were still working
+  let agentsDone = null;
+  const read = new Set(); // notes the model has taken
   const user =(text, uuid, extra = {}) => ({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, session_id: '', uuid, ...extra });
   const settle = () => {
-    if (finished || ![...sent].every((u) => consumed.has(u))) return;
+    if (finished || agents || awaiting || ![...sent].every((u) => consumed.has(u))) return;
     finished = true;
+    clearTimeout(agentsDone);
     finish();
   };
   return {
     get finished() { return finished; },
+    get sessionId() { return sessionId; },
     // A failed write surfaces as the run's exit; nothing else reads it.
     start(prompt) { send(user(prompt, request)).catch(() => {}); },
     // 'next' lands the note at the next step boundary of the running turn.
@@ -648,22 +672,40 @@ export function claudeStreamSession({ send, finish, receipt }) {
     },
     line(ev) {
       if (typeof ev.session_id === 'string' && ev.session_id) sessionId = ev.session_id;
-      if (ev.type === 'user' && notes.has(ev.uuid)) receipt(ev.uuid, 'queued_unread');
+      if (ev.type === 'user' && notes.has(ev.uuid)) { if (!read.has(ev.uuid)) receipt(ev.uuid, 'queued_unread'); }
+      // Claude's own account of a message: queued when it arrives, started when the model takes it.
+      else if (ev.type === 'command_lifecycle' && notes.has(ev.command_uuid)) {
+        const id = ev.command_uuid;
+        if (ev.state === 'queued') receipt(id, 'queued_unread');
+        else if (ev.state === 'started') { read.add(id); receipt(id, answer ? 'received' : 'received_mid_turn'); }
+        else if (['cancelled', 'discarded', 'refused'].includes(ev.state)) { receipt(id, 'failed'); sent.delete(id); settle(); }
+      } else if (ev.type === 'system' && ev.subtype === 'background_tasks_changed' && Array.isArray(ev.tasks)) {
+        agents = ev.tasks.filter((t) => t?.task_type === 'local_agent').length;
+        clearTimeout(agentsDone);
+        // Their end begins another turn. Should none come, the answer there is stands.
+        if (!agents && awaiting) agentsDone = setTimeout(() => { awaiting = false; settle(); }, AGENT_FOLLOWUP_MS);
+      } else if (ev.type === 'system' && ev.subtype === 'init') clearTimeout(agentsDone);
       else if (ev.type === 'result') {
+        // A turn begun by a background task ending, not by a message. Only a
+        // subagent's was waited for; any other must not replace the answer.
+        const background = ev.origin?.kind === 'task-notification';
+        if (background && !awaiting) return;
+        clearTimeout(agentsDone);
+        awaiting = agents > 0;
         last = ev;
         // ponytail: a result without user_message_uuids (an older Claude) is
         // taken to consume everything outstanding, so the run cannot hang on
         // it; a note's receipt is then a guess. Drop this once 2.1.290 is the floor.
-        const turn = Array.isArray(ev.user_message_uuids) ? ev.user_message_uuids : [...sent].filter((u) => !consumed.has(u));
+        const turn = Array.isArray(ev.user_message_uuids) ? ev.user_message_uuids : background ? [] : [...sent].filter((u) => !consumed.has(u));
         // The turn that took the request holds its answer. A later turn that
         // took only Magi's own wrap-up note, because the answer was already
         // complete when the note landed, must not replace it.
-        if (turn.includes(request)) answer = ev;
+        if (background || turn.includes(request)) answer = ev;
         else if (answer && turn.length && turn.every((u) => ownNotes.has(u))) afterAnswer = true;
         else afterAnswer = false;
         for (const uuid of turn) {
           consumed.add(uuid);
-          if (notes.has(uuid)) receipt(uuid, turn.includes(request) ? 'received_mid_turn' : 'received');
+          if (notes.has(uuid) && !read.has(uuid)) receipt(uuid, turn.includes(request) ? 'received_mid_turn' : 'received');
         }
         settle();
       }

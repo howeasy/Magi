@@ -116,7 +116,7 @@ test('errors keep a code and recovery step in the visible text', () => {
   const result = toolError(Object.assign(new Error('DATABASE_PASSWORD=private-value'), { code: 'PEER_FAILED' }));
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /PEER_FAILED:/);
-  assert.match(result.content[0].text, /Next: Inspect the peer CLI failure/);
+  assert.match(result.content[0].text, /Next: Continue on this taskId/);
   assert.doesNotMatch(result.content[0].text, /private-value/);
 });
 

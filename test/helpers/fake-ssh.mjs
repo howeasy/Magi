@@ -56,6 +56,7 @@ if (file === 'git-receive-pack' || file === 'git-upload-pack') {
 }
 const env = { ...process.env, MAGI_HOME: process.env.FAKE_SSH_MAGI_HOME ?? process.env.MAGI_HOME };
 delete env.FAKE_SSH_LOG;
+Object.assign(env, JSON.parse(process.env.FAKE_SSH_ENV ?? '{}')); // where the worker there must behave otherwise than one here
 const child = spawn(file, args, { stdio: 'inherit', env, windowsHide: true });
 child.on('error', (e) => { process.stderr.write(`fake-ssh: ${e.message}\n`); process.exit(127); });
 child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)));

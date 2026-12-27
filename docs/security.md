@@ -44,7 +44,7 @@ What that produces on the wire:
 
 | Headless path | Review controls | Writes allowed | Writes and commands (`allowCommands`, under the wrapper) |
 |---|---|---|---|
-| Codex | `sandbox:"read-only"` on `thread/start`/`thread/resume` and `sandboxPolicy:{type:"readOnly"}` on the turn, `approvalPolicy:"never"` | `sandbox:"workspace-write"` and `sandboxPolicy:{type:"workspaceWrite"}`, scoped by the request's `cwd` | unchanged: workspace-write already runs commands |
+| Codex | `sandbox:"read-only"` on `thread/start`/`thread/resume` and `sandboxPolicy:{type:"readOnly"}` on the turn, `approvalPolicy:"never"` | `sandbox:"workspace-write"` and `sandboxPolicy:{type:"workspaceWrite"}`, scoped by the request's `cwd` | unchanged: workspace-write already runs commands, unless they are withheld (below) |
 | Claude | `--safe-mode --restricted --strict-mcp-config`, empty MCP config, `dontAsk`, `--permission-prompts none`, and only Read/Grep/Glob/WebFetch/WebSearch | `--permission-mode acceptEdits`, `--permission-prompts none`, `--strict-mcp-config` with an empty MCP config | `--permission-mode bypassPermissions`, `--strict-mcp-config` with an empty MCP config |
 | omp | `--mode rpc --no-ui --no-extensions --no-skills`, `--tools read,grep,glob,web_search --approval-mode always-ask` | `--mode rpc --no-ui --no-extensions --no-skills`, `--approval-mode write` | the same, `--approval-mode yolo` |
 
@@ -128,6 +128,56 @@ On Windows (omp 18.8.6, a pass-through wrapper, no sandbox) the wrapper got
 `omp.exe` with `--approval-mode yolo`, and the worker ran a command and wrote
 in its directory.
 
+#### The shipped bubblewrap wrapper
+
+`deploy/magi-bwrap-wrapper.mjs` is a ready `MAGI_WORKER_WRAPPER` for a Linux
+host with `bwrap`, in place of a pass-through. Magi
+starts each worker as `node magi-bwrap-wrapper.mjs [options] -- <worker argv>`;
+the wrapper runs it as `bwrap` with:
+
+| | |
+|---|---|
+| everything | read-only (`--ro-bind / /`): the toolchain, `~/.rustup`, `~/.local/bin`, the repository |
+| writable | the worker's working directory (`MAGI_WORKER_CWD`); a linked worktree's git directory and the main repository's (a commit needs both; `--git ro` refuses); `CARGO_TARGET_DIR`; `~/.cargo` with `bin/` read-only; `MAGI_HOME`; `~/.omp`, `~/.claude`, `~/.claude.json`, `~/.codex`; each `--rw <dir>` |
+| `/tmp`, `/proc`, `/dev` | a private tmpfs, a private proc with its own pid namespace, a minimal `/dev` |
+| network | allowed (`--no-network` unshares it; model calls then fail) |
+| masked | `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config/gh` become empty read-only tmpfs; `SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN` are removed (`--hide`, `--unset`, `--no-default-hide`) |
+
+Deploy it by pointing `MAGI_WORKER_WRAPPER` at node and the script, with the
+policy as flags (the value is a JSON array; `docs/install.md`). Here a
+lock directory for builds is made writable too:
+
+```
+MAGI_WORKER_WRAPPER='["/usr/bin/node","/srv/magi/deploy/magi-bwrap-wrapper.mjs","--rw","/run/user/1000/build-slots"]'
+```
+
+`--dry-run` prints the exact `bwrap` command. Limits, stated plainly: the
+worker can still change the main repository's refs through the writable git
+directory (use `--git ro` for workers that only edit files); `~/.omp`,
+`~/.claude` and `~/.codex` are writable and hold the harnesses' credentials, so
+a worker can read them (the sandbox masks the operator's other credentials, not
+its own harness's); the private `/tmp` is writable but ephemeral; and bwrap
+needs unprivileged user namespaces, which `bwrap --ro-bind / / true` shows.
+
+Checked on 2026-11-24 (Ubuntu, bubblewrap 0.9.0, node 24.22.1) from a
+throwaway copy, with the wrapper in front of the real tools:
+
+- `cargo build` with `CARGO_TARGET_DIR=/srv/targets/...` through
+  a build-lock script compiled and ran the crate; a write to
+  `$HOME`, to `/srv/projects` and to `~/.cargo/bin` failed with `Read-only
+  file system`; `~/.ssh` listed empty; `SSH_AUTH_SOCK` was empty; crates.io
+  answered 200.
+- **omp 18.22.1**, through Magi's engine (`makeServerEngine`, one REVIEW and one
+  DELEGATE with `allowCommands`, `--approval-mode yolo`): the REVIEW read the crate
+  and replied with a STATUS line; the DELEGATE wrote a file in its worktree, ran
+  `cargo build` (exit 0), and reported the `$HOME`
+  write refused and `~/.ssh` empty.
+- **Claude Code 2.1.310** headless started under the wrapper and reached the
+  API, but its weekly limit was spent ("resets Nov 26, 10am"), so it ran no
+  command. That a Claude worker runs `cargo build` under the wrapper is **not yet
+  confirmed**; the commands to confirm it once the limit resets are in
+  `docs/install.md`, "Verifying the bubblewrap wrapper".
+
 ### Claude
 
 The review path removes shells, editors, inherited MCP servers, hooks,
@@ -163,9 +213,28 @@ who set `sandbox_workspace_write.network_access` in `config.toml` no longer
 gets it on a headless delegate (unverified whether the turn policy or the
 config wins on 0.160.1).
 
-The Codex sandbox constrains command execution. It does not establish that
-every inherited MCP connector is incapable of an external mutation. That
-separate capability boundary remains to be audited.
+The Codex sandbox constrains command execution, and nothing else: an MCP
+server, an app connector or a plugin runs outside it. Audited on 0.174.0
+(2026-12-26), a headless worker, a read-only reviewer included, inherited 360
+tools: a REPL server that ran a command the sandbox would have refused, and
+connectors that can deploy a site, drive the desktop and use a stored payment
+card. So every headless Codex now starts with each `[mcp_servers.*]` of
+`config.toml` disabled and `features.apps` and `features.plugins` off
+(`codexIsolationFlags`, `src/transport.mjs`), as the Claude peer always has.
+754 past workers had used such tools in 17 threads. An operator who needs one
+names it in `MAGI_CODEX_KEEP_MCP` on the Magi server (`name,name`, and `apps` or
+`plugins`); the bridge itself is never kept. Not covered: servers a trusted
+project's own `.codex/config.toml` adds.
+
+**Commands withheld.** Codex has no mode that allows edits and refuses
+commands, so until 2026-12-26 `allowCommands: false` did nothing there (248
+requests had asked). It now removes the shell (`features.shell_tool` and
+`features.unified_exec` off, `MAGI_CODEX_KEEP_MCP` ignored). Codex also reads
+files through that shell, so the worker is given `magi worker-files`, a
+read-only server with `read_file`, `list_files`, `search` and `git_read`
+(`src/worker-files.mjs`; git subcommands and options are allowlisted, and none
+can start a program). Edits go through `apply_patch`. Run live on 0.174.0: the
+worker had no way to run a command, read a file and made an edit.
 
 ### omp
 
@@ -291,10 +360,12 @@ second header. These backstops do not guarantee all secrets are detected.
   same sender is suppressed for 5 minutes (`NOTE_DUPLICATE`)
 - Headless peers: 40-minute default timeout, 60-minute cap, killed by process
   tree
-- Background headless peers: 4 concurrent runs per server process, including
-  combined adapters; `MAGI_MAX_BACKGROUND` changes the cap on restart.
-  `BACKGROUND_LIMIT` refuses excess work before launching it. Blocking calls
-  are not charged to this cap. Server exit, stdin closure and SIGTERM kill
+- Background headless peers: 4 concurrent runs per host (not per server) across
+  every Magi server on the machine; `MAGI_MAX_BACKGROUND` changes the cap on
+  restart. Runs allowed to write are capped at 2 per host (`MAGI_MAX_WORKERS`).
+  A run over a cap waits in a bounded queue (`MAGI_QUEUE_DEPTH`, 8; `0` refuses);
+  `BACKGROUND_LIMIT` appears when the queue is full too. Blocking read-only
+  calls take no slot. Server exit, stdin closure and SIGTERM kill
   tracked CLI children; POSIX runs own a process group so descendants die too.
 - Output: 32 MB combined stdout/stderr cap, 80k character response cap
 

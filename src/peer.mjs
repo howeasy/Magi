@@ -47,13 +47,18 @@ import {
   CHANNEL_WINDOW_MS,
   recordRequestDelivery,
   recordCardDelivery,
+  dropCommandGrant,
 } from './state.mjs';
 import { cap, BridgeError } from './exec.mjs';
 import { workerWrapper, WRAPPER_ENV } from './worker-wrapper.mjs';
-import { remoteConfig } from './remote.mjs';
+import { remoteConfig, remoteSnapshot, isRemoteFolder } from './remote.mjs';
+import { planLane, laneView, listCooldowns, lanesPath } from './lanes.mjs';
+import { packReply } from './replies.mjs';
 import { attachFiles, fileMeta, filesBlock } from './artifacts.mjs';
 import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
+import { writersIn } from './slots.mjs';
+import { projectDefaults } from './projects.mjs';
 
 export const DEFAULT_TIMEOUT_MS = 2400000; // 40 min: these are intensive coding sessions
 export const MAX_TIMEOUT_MS = 3600000; // 60 min hard cap
@@ -84,8 +89,22 @@ export function adviceLines(advice, peerName) {
 // wrap up because its time was nearly gone.
 export function runNotes(r) {
   const n = r?.capacityRetries;
-  return (n ? `\n\n[magi] The model provider was at capacity: this run was started again ${n} time${n === 1 ? '' : 's'} before it answered.` : '') +
+  const f = r?.failover?.[0];
+  // Which model answered is said on every headless reply that knows it: a
+  // review read as one model's was found to be another's (2026-12).
+  return (r?.modelNote ? `\n\n[magi] Check the model: ${r.modelNote}. Pass model to pin it.` : r?.model ? `\n\n[magi] Answered on ${r.model}.` : '') + (n ? `\n\n[magi] The model provider was at capacity or dropped the connection: this run was started again ${n} time${n === 1 ? '' : 's'} before it answered.` : '') +
+    (f ? `\n\n[magi] Lane "${f.lane}" had spent its usage limit${f.resetsAt ? ` (resets ${new Date(f.resetsAt).toISOString().slice(0, 16)}Z)` : ''} and had changed nothing, so this run was started again on lane "${r.lane}"${r.model ? ` (model ${r.model})` : ''}. The card records both attempts.` : '') +
     (r?.wrapUp ? '\n\n[magi] This run neared its time limit and the worker was told to wrap up, so the reply may be partial. Continue the card with its taskId to resume the worker where it stopped.' : '');
+}
+
+// The hold that makes an interactive orchestrator record an outcome before it
+// opens the fourth card is its discipline; an unattended controller (a fleet
+// worker session that records outcomes elsewhere, or never) would be jammed by
+// it. MAGI_RECONCILE_GATE=off, set in that session's environment, lifts the hold
+// and the reminder lines for that server only; cards still expire unchecked
+// after a day (autoReconcile), and the default is unchanged.
+function reconcileGate() {
+  return (process.env.MAGI_RECONCILE_GATE ?? '').trim().toLowerCase() !== 'off';
 }
 
 // Notes are conversation, not an oversize handoff. Keep them small even when
@@ -106,6 +125,28 @@ export function assertNotPeerProcess() {
   }
 }
 
+// Why an omp caller can go unverified, and the fix. omp 19 hosts every MCP server in its per-user
+// daemon, so the Magi server's parent is the daemon, not the session, and the pid registry cannot
+// name the caller. With mcp.shared off the server is the session's own child again (checked on omp
+// 19.2.1: the same request is refused with the setting on and runs with it off).
+export const OMP_ORIGIN_HINT = 'Magi could not tell which omp session is calling. omp 19 hosts MCP servers in its daemon, so the session is not the server\'s parent: run `omp config set mcp.shared false`, then restart this omp session (`omp --resume <id>` keeps it). A session not listed under "live omp sessions" in `magi doctor` has no Magi extension loaded.';
+
+// What to do after a run ended badly, by code. A spent usage limit is the case where the obvious
+// move, sending the same request again, is the one that fails again.
+const RUN_NEXT = {
+  QUOTA_SPENT: 'Choose another lane or model, or wait for the reset time above; the same request to this provider fails again until then.',
+  LANE_COOLING: 'Nothing was sent. Wait for the reset time above, or name a lane that is not cooling (kind:"lanes" lists their state).',
+  INTERRUPTED: 'Look at the working directory for partial work (git status, git diff), then send the request again.',
+  QUEUE_TIMEOUT: 'Nothing ran. Send the request again.',
+  REMOTE_FAILED: 'Nothing ran there. Fix what the message names, or send it without host (or to another host); the same request fails the same way until then.',
+  REMOTE_UNREACHABLE: 'Nothing ran. Name another host from remotes.json, or drop host.',
+  REMOTE_NEEDS_GIT: 'Nothing ran. Set workingDirectory to a git checkout here, or to the absolute path of a folder on that machine.',
+  TREE_TOO_LARGE: 'Nothing ran. Send it from a clean git worktree, or ignore the files the message counts.',
+  PEER_FAILED: 'Continue on this taskId to resume the worker where it stopped (kind:"transcript" with the taskId shows how far it got). If it fails the same way again, resolve what the message names first.',
+  TIMEOUT: 'Look at the working directory for partial work, then continue on this taskId (it resumes the worker) with a narrower ask or a higher timeoutMs.',
+  BACKGROUND_LIMIT: 'Wait for the PEER REPLY of an earlier card to free a slot, then send again; wait:true runs one inline.',
+};
+
 function errText(e, action) {
   const code = e.code ?? 'BRIDGE_FAILED';
   const roleNext = {
@@ -118,7 +159,7 @@ function errText(e, action) {
   const next = {
     BAD_REQUEST: 'Correct the named request field and call again.',
     NO_LIVE_PEER: 'Use kind:"peers" to choose a reachable local session; requests can use delivery:"headless".',
-    PEER_FAILED: 'Inspect the peer CLI failure and resolve it before requesting another run.',
+
     EMPTY_REPLY: 'Check the peer CLI output and authentication before requesting another run.',
     SPAWN_UNSUPPORTED: 'Start the peer in its own harness, then select it with kind:"peers".',
     UNKNOWN_TASK: 'Read the task_id from the request or question header and use that taskId.',
@@ -127,6 +168,7 @@ function errText(e, action) {
     NOTE_TOO_LARGE: 'Put the detail in a file and send its path in a shorter message.',
     WORKER_FINISHING: 'Send a follow-up request on this taskId; it resumes the worker\'s thread with your note in it.',
     WORKER_RETRYING: 'Send the note again in a minute or two; nothing was delivered and nothing is charged against your note budget.',
+    ...RUN_NEXT,
   }[code] ?? 'Follow the recovery instructions above; inspect `magi doctor` and `magi exchange <task_id>` if the cause is unclear.';
   return redact(`magi error - ${code}: ${e.message}\nNext: ${next}`).text;
 }
@@ -140,6 +182,16 @@ export function selfName(fallback, peer) {
   if (!/^[a-z][a-z0-9_-]{0,31}$/.test(name)) throw new BridgeError('BAD_REQUEST', `--as "${name}" must be a short lowercase identifier. Restart with --as <harness>, using a-z, 0-9, _ or - (at most 32 characters).`);
   if (name === peer && name !== 'omp') throw new BridgeError('BAD_REQUEST', `--as "${name}" is the peer this server talks to; a session cannot consult itself. Restart with --as set to the harness that loads this server.`);
   return name;
+}
+
+// A ref is one line the caller tags a card with (a PR, a fleet task id). It is
+// printed in logs and passed to hooks, so it carries no newline or control character.
+function refProblem(ref) {
+  if (ref === undefined || ref === null) return null;
+  if (typeof ref !== 'string' || !ref.trim() || ref.length > 120 || /[\u0000-\u001f\u007f]/.test(ref)) {
+    return new BridgeError('BAD_REQUEST', 'ref must be one non-empty line of at most 120 characters (a PR number, a task id). Correct it and call again.');
+  }
+  return null;
 }
 
 export function toolError(e, action) {
@@ -210,6 +262,8 @@ export function makeEngine(cfg) {
 
   async function handleRequest(a, ctx = {}) {
     assertNotPeerProcess();
+    const badRef = refProblem(a.ref);
+    if (badRef) return toolError(badRef);
 
     const taskId = a.taskId || newTaskId();
     const previous = readTask(taskId);
@@ -226,7 +280,23 @@ export function makeEngine(cfg) {
     // reply reaches the orchestrator the way a live peer's does. timeoutMs
     // limits execution or the live reply wait, not setup/delivery.
     let wait = a.wait ?? spec.wait;
-    const timeoutMs = Math.min(a.timeoutMs ?? defaultTimeoutMs(), MAX_TIMEOUT_MS);
+    // A lane (src/lanes.mjs) stands for harness, model, limits and a fallback
+    // order. It starts a fresh headless worker on this host, and what the caller
+    // sets itself (model, timeoutMs, allowCommands) still wins. A cooling lane is
+    // replaced by its fallback here, or refused (LANE_COOLING) with its reset time.
+    let laneUse = null;
+    if (a.lane) {
+      if (a.peer || a.host || a.delivery === 'live' || a.delivery === 'steer') {
+        return toolError(new BridgeError('BAD_REQUEST', 'lane starts a fresh headless worker on this machine; it cannot be combined with peer, host or delivery "live"/"steer". Drop lane, or drop the other field.'));
+      }
+      try { laneUse = planLane(a.lane, { peer: peerName, model: a.model }); } catch (e) { return toolError(e); }
+    }
+    // The operator's standing defaults for this folder (projects.json). Its model
+    // is for a fresh worker only: a resumed one keeps the model it has.
+    let project;
+    try { project = projectDefaults(cwd, { peer: peerName, mode }); } catch (e) { return toolError(e); }
+    const model = a.model ?? laneUse?.lane.model ?? (previous || a.resumeThreadId || laneUse ? undefined : project.model);
+    const timeoutMs = Math.min(a.timeoutMs ?? laneUse?.lane.timeoutMs ?? defaultTimeoutMs(), MAX_TIMEOUT_MS);
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
       return toolError(new BridgeError('BAD_REQUEST', a.timeoutMs === undefined
         ? `MAGI_TIMEOUT_MS on this Magi server is "${process.env.MAGI_TIMEOUT_MS}", not a positive number of milliseconds. Pass timeoutMs on the request, or have the operator fix the variable and restart the harness.`
@@ -251,7 +321,7 @@ export function makeEngine(cfg) {
     // A continuing card is still in progress; only new cards face the debt hold.
     if (!previous) {
       autoReconcile();
-      const owed = unreconciledFor(orchestrator, { cwd, session: sender, limit: MAX_UNRECONCILED + 1, tasks: ledger() });
+      const owed = reconcileGate() ? unreconciledFor(orchestrator, { cwd, session: sender, limit: MAX_UNRECONCILED + 1, tasks: ledger() }) : [];
       if (owed.length > MAX_UNRECONCILED) {
         return toolError(new BridgeError('RECONCILE_FIRST',
           `${owed.length}+ cards in your session have answered turns with no outcome recorded (${owed.slice(0, MAX_UNRECONCILED).join(', ')}, ...). ` +
@@ -272,7 +342,17 @@ export function makeEngine(cfg) {
     // else. A continuation inherits the card's grant and may narrow it
     // (allowCommands:false); a card opened without it keeps none. Unasked, a
     // new card gets it where it can run (commandsByDefault, below).
-    let allowCommands = Boolean(a.allowCommands ?? previous?.allowCommands);
+    // A lane may carry allowCommands for a card it opens; only a write-granted
+    // DELEGATE can use it, and a value on the request itself wins.
+    const laneCommands = !previous && a.allowCommands === undefined && spec.writes && allowWrites ? laneUse?.lane.allowCommands : undefined;
+    if (project.allowCommands === false && (a.allowCommands === true || laneCommands === true)) {
+      return toolError(new BridgeError('BAD_REQUEST', `The operator allows no shell commands to workers in ${cwd} (projects.json). Drop allowCommands${laneCommands ? ' by passing allowCommands: false over the lane' : ''}; have the worker name the commands it wants run.`));
+    }
+    // Said, not merely unset: an explicit false (the project's, the request's or
+    // the lane's) is enforced by every harness, and lasts for the card. Codex would
+    // otherwise run commands in its own sandbox whatever Magi granted.
+    const commandsWithheld = project.allowCommands === false || a.allowCommands === false || laneCommands === false || (a.allowCommands === undefined && Boolean(previous?.commandsWithheld));
+    let allowCommands = !commandsWithheld && Boolean(a.allowCommands ?? laneCommands ?? previous?.allowCommands);
     if (previous && a.allowCommands === true && !previous.allowCommands) {
       return toolError(new BridgeError('BAD_REQUEST', `Task ${taskId} was opened without allowCommands; a continuation cannot add it. Open a new DELEGATE card with allowCommands: true.`));
     }
@@ -315,10 +395,13 @@ export function makeEngine(cfg) {
       if ((a.delivery === 'live' || a.delivery === 'steer') && !a.peer && !(previous && previous.peerTarget && !previous.peerTarget.headless)) {
         return toolError(new BridgeError('BAD_REQUEST', `A live worker on ${host} is named with peer (kind:"peers" with host lists them). Add peer, or drop delivery for a fresh headless worker there.`));
       }
-      // ponytail: a remote worker runs no shell commands (no containment there
-      // that this server can vouch for) and keeps no persona (its session is on
-      // that machine); a remote launch wrapper and a host on the persona lift these.
-      if (allowCommands) return toolError(new BridgeError('BAD_REQUEST', `allowCommands is not available on a remote worker yet: this server's launch wrapper contains workers here, not on ${host}. Drop allowCommands, or drop host.`));
+      // A remote worker runs no shell commands, and this is a decision, not a gap: it
+      // works in a cold git-snapshot worktree (no target/, no build caches), so a build
+      // or test there starts from nothing, and no containment there is one this server
+      // can vouch for. Work that needs commands runs where its build state is: a worker
+      // on that machine, started by its own Magi (a controller per host), under its own
+      // launch wrapper. Persona is out for a different reason: its session is on that machine.
+      if (allowCommands) return toolError(new BridgeError('BAD_REQUEST', `allowCommands is not available on a remote worker, by design: ${host}'s worker gets a cold copy of this tree (no target/ or build caches, so a build or test would start from nothing) and this server's launch wrapper contains workers here, not there. Run the commands where the build state is: a controller on ${host} delegating to its own workers. Or drop allowCommands (read and edit only), or drop host.`));
       if (a.persist) return toolError(new BridgeError('BAD_REQUEST', `persist is not available on a remote worker yet. Drop persist; continue the card with taskId to keep the worker's context.`));
     }
 
@@ -331,7 +414,13 @@ export function makeEngine(cfg) {
     }
     // The artifact is fixed before the round opens, so the ledger can say what
     // each round was about when a reply arrives late.
-    const snapshot = repoSnapshot(cwd, a.diffRef);
+    // A folder that is on the named host already is read there, by its own git.
+    let snapshot;
+    let inPlace = false;
+    try {
+      inPlace = Boolean(host && !a.peer && isRemoteFolder(remoteConfig(host), cwd));
+      snapshot = inPlace ? await remoteSnapshot({ remote: remoteConfig(host), cwd, diffRef: a.diffRef, signal: ctx.signal }) : await repoSnapshot(cwd, a.diffRef);
+    } catch (e) { return toolError(e); }
     // A bake-off pins two artifacts, one per worktree, diffed against the
     // commit both started from so a committed and an uncommitted
     // implementation are measured the same way. Labels carry no authorship.
@@ -343,7 +432,7 @@ export function makeEngine(cfg) {
       contestants = [];
       for (const [label, dir] of [['A', a.bakeoff.a], ['B', a.bakeoff.b]]) {
         if (!existsSync(dir)) return toolError(new BridgeError('BAD_REQUEST', `Implementation ${label} directory does not exist: ${dir}. Create the worktree first (git worktree add) and pass its path in bakeoff.`));
-        contestants.push({ label, snapshot: repoSnapshot(dir, a.bakeoff.base ?? 'worktree', { everything: true }) });
+        contestants.push({ label, snapshot: await repoSnapshot(dir, a.bakeoff.base ?? 'worktree', { everything: true }) });
       }
     }
 
@@ -374,12 +463,12 @@ export function makeEngine(cfg) {
       if (host && !liveThere) decision = { mode: 'headless' };
       else if (host) decision = await cfg.pickDelivery({ delivery: 'live', target: a.peer ?? address, cwd, kind: 'request', host, caller: sender });
       else decision = await cfg.pickDelivery({
-        delivery: wantsPersona || recordedTarget?.headless ? 'headless' : continuingLive && (a.delivery ?? 'auto') === 'auto' ? 'live' : (a.delivery ?? 'auto'),
+        delivery: laneUse || wantsPersona || recordedTarget?.headless ? 'headless' : continuingLive && (a.delivery ?? 'auto') === 'auto' ? 'live' : (a.delivery ?? 'auto'),
         target: a.peer ?? address, cwd, kind: 'request', caller: sender,
       });
       if (orchestrator === peerName) {
         if (sender.identityVerified !== true || sameSession(sender, sender) !== true) {
-          throw new BridgeError('AMBIGUOUS_ORIGIN', 'OMP-to-OMP requests require a verified caller session. Restart Magi from the registered OMP session.');
+          throw new BridgeError('AMBIGUOUS_ORIGIN', `OMP-to-OMP requests require a verified caller session. ${OMP_ORIGIN_HINT}`);
         }
         if (decision.mode === 'live') requireOtherSession(sender, decision.target);
         else if (a.resumeThreadId ?? recordedTarget?.id ?? persona?.sessionId) {
@@ -404,7 +493,7 @@ export function makeEngine(cfg) {
     // caller says allowCommands:false; where it cannot (live, remote, no
     // wrapper, no writes) nothing changes and nothing is refused.
     let commandsNote = null;
-    if (!previous && a.allowCommands === undefined && spec.writes && allowWrites && !host && decision.mode === 'headless') {
+    if (!previous && !commandsWithheld && a.allowCommands === undefined && laneCommands === undefined && spec.writes && allowWrites && !host && decision.mode === 'headless') {
       let wrapper = null;
       try { wrapper = workerWrapper(); } catch { /* malformed: the server refuses commands when asked */ }
       if (wrapper) {
@@ -420,7 +509,7 @@ export function makeEngine(cfg) {
     if (wantsAdvisor && decision.mode === 'headless') {
       let plan;
       try {
-        plan = await cfg.advisor.plan({ model: a.model, resuming: Boolean(a.resumeThreadId || recordedTarget?.headless || persona?.sessionId) });
+        plan = await cfg.advisor.plan({ model, resuming: Boolean(a.resumeThreadId || recordedTarget?.headless || persona?.sessionId) });
       } catch (e) {
         plan = { ok: false, code: 'ADVISOR_NO_MODEL', message: `The advisor's model could not be decided (${redact(String(e.message)).text}). Drop advisor, or fix omp's configuration and retry.` };
       }
@@ -454,6 +543,9 @@ export function makeEngine(cfg) {
           liveCard: decision.mode === 'live' && spec.writes,
           allowWrites,
           allowCommands,
+          commandsWithheld,
+          lane: laneUse ? { name: laneUse.lane.name, ...(laneUse.requested !== laneUse.lane.name ? { requested: laneUse.requested } : {}), model: model ?? null } : null,
+          ref: a.ref ?? null,
           snapshot: {
             diffRef: snapshot.diffRef,
             diffSha256: snapshot.diffSha256,
@@ -479,11 +571,21 @@ export function makeEngine(cfg) {
     if (advisorNotApplied) ctx.progress?.(advisorNotApplied);
     if (writeNote) ctx.progress?.(writeNote);
     if (commandsNote) ctx.progress?.(commandsNote);
+    // Two writers in one folder is allowed, and said.
+    let sharedNote = null;
+    if (allowWrites && !host) {
+      try {
+        const others = writersIn(cwd, { except: taskId });
+        if (others.length) sharedNote = `another writing run is already in this folder (${others.map((e) => `${e.taskId} ${e.state}`).join(', ')}): their edits mix, and one's tests can fail on the other's changes. Wait for it, or give this card its own git worktree.`;
+      } catch { /* a busy ledger: the warning is advice, never a reason to refuse */ }
+    }
+    if (sharedNote) ctx.progress?.(sharedNote);
     // Everything a caller should read about how the request was routed or limited.
-    const notes = [advisorNotApplied, writeNote, commandsNote].filter(Boolean);
+    const laneNote = laneUse ? `lane ${laneUse.lane.name}${laneUse.requested !== laneUse.lane.name ? ` (took over from ${laneUse.requested}, cooling until ${new Date(laneUse.skipped[0].until).toISOString().slice(0, 16)}Z)` : ''}, model ${model ?? 'the harness default'}` : null;
+    const notes = [advisorNotApplied, writeNote, commandsNote, sharedNote, laneNote, snapshot.note].filter(Boolean);
     // What the caller reads when an advisor did run: which model reviewed, and its notes.
-    const advisorFooter = (r) => (advisorPlan ? cfg.advisor.describe(advisorPlan, r?.workerModel) + adviceLines(r?.advice, peerName) : '') + (r?.remoteFooter ?? '') + runNotes(r);
-    const advisorSummary = () => (advisorPlan ? { model: advisorPlan.model, differentVendor: advisorPlan.differentVendor, worker: advisorPlan.worker } : undefined);
+    const advisorFooter = (r) => (advisorPlan ? cfg.advisor.describe(advisorPlan, r?.workerModel, r?.advisorTurns) + adviceLines(r?.advice, peerName) : '') + (r?.remoteFooter ?? '') + runNotes(r);
+    const advisorSummary = (r) => (advisorPlan ? { model: advisorPlan.model, differentVendor: advisorPlan.differentVendor, worker: advisorPlan.worker, ...(r.advisorTurns ? { reviews: r.advisorTurns.reviews, failed: r.advisorTurns.failed } : {}) } : undefined);
 
     // What the project already knows about this task rides along; nothing
     // waits on memory being there.
@@ -530,6 +632,7 @@ export function makeEngine(cfg) {
       maxRounds,
       task: a.task,
       context: a.context,
+      projectRules: project.brief,
       independence: a.independence,
       evidenceRequirements: a.evidenceRequirements,
       outputHints: a.outputHints,
@@ -545,13 +648,20 @@ export function makeEngine(cfg) {
       takesNotes: Boolean(cfg.deliverHeadlessNote),
       // A headless worker there works in a copy of this tree; a live one in its own checkout.
       host: host && decision.mode === 'headless' ? host : null,
+      inPlace,
       orchestratorHost: host && decision.mode === 'live' ? hostname() : null,
       cli: host && decision.mode === 'live' ? remoteConfig(host).magi.replace(/\\/g, '/') : undefined,
     });
 
     recordExchange(taskId, { kind: 'request', round, from: orchestrator, fromName: sender?.name, to: peerName, toName: labelOf(decision.target ?? a.peer, peerName), mode, via: decision.mode, protocol: PROTOCOL, framing: compact ? 'turn' : 'full', writePolicy: req.writePolicy, ...(allowCommands ? { allowCommands: true } : {}), ...(files.length ? { files: fileMeta(files) } : {}), task: a.task, context: a.context || undefined, text: req.text });
     // What this orchestrator still owes the ledger, said where it will read it.
-    const debt = unreconciledFor(orchestrator, { cwd, session: sender, except: taskId, tasks: ledger() });
+    const debt = reconcileGate() ? unreconciledFor(orchestrator, { cwd, session: sender, except: taskId, tasks: ledger() }) : [];
+    // Pointer mode: a bounded summary and where the full reply is kept, not up to 80,000 characters
+    // in this session's context. A lane may default it on; the request's own value wins.
+    const pointer = a.pointer ?? laneUse?.lane.pointer ?? false;
+    // A session that opened a card in the last two hours has read the full guidance in its receipt
+    // and reply footer; the next ones carry the short form. Unverified identity: always the full form.
+    const seenGuide = Boolean(sender && ledger().some((t) => t.taskId !== taskId && t.orchestrator === orchestrator && (t.rounds.at(-1)?.openedAt ?? 0) > Date.now() - 2 * 3600_000 && sameSession(t.orchestratorTarget, sender) === true));
 
     const common = {
       taskId,
@@ -559,12 +669,15 @@ export function makeEngine(cfg) {
       cwd,
       allowWrites,
       allowCommands,
+      withholdCommands: commandsWithheld,
       writePolicy: req.writePolicy,
       // An explicit resumeThreadId still wins; otherwise a named persistent peer
       // resumes the session its own last run produced.
       resumeThreadId: a.resumeThreadId ?? (recordedTarget?.headless ? recordedTarget.id : null) ?? persona?.sessionId,
       // Headless only: a live session runs whatever its human chose.
-      model: a.model,
+      model,
+      lane: laneUse ? { name: laneUse.lane.name, model: model ?? null, concurrency: laneUse.lane.concurrency, rest: laneUse.rest } : undefined,
+      ref: a.ref,
       advisor: advisorPlan,
       timeoutMs,
       signal: ctx.signal,
@@ -597,25 +710,56 @@ export function makeEngine(cfg) {
     // A headless run, awaited when the caller wants the reply inline, else
     // started and left to finish on its own: the reply is then recorded and
     // delivered to the orchestrator's origin exactly as a live peer's is.
+    let ranOn = host;
+    const headlessTarget = (id) => ({ harness: peerName, id: id ?? common.resumeThreadId ?? null, headless: true, ...(ranOn ? { host: ranOn } : {}), ...(wantsPersona ? { name: a.persist } : {}) });
+    // The worker's session is recorded as soon as it has one, so a run that
+    // fails or times out can be read (kind:"transcript") and continued.
+    common.onSession = (id) => { retryState(() => setPeerTarget(taskId, headlessTarget(id), round)).catch(() => {}); };
+    // A queued run can go to another machine (`magi queue move`) when nothing
+    // ties it to this one. Its request is written again: a worker there edits a
+    // copy of the tree and runs no commands. A grant this server gave by default
+    // is dropped with it, as it is for a request sent with host.
+    common.fixed = a.allowCommands === true || laneCommands === true ? 'it was granted shell commands, which a worker on another machine does not get'
+      : common.resumeThreadId || wantsPersona ? 'it continues a worker session that is on this machine'
+        : contestants ? 'it compares folders on this machine'
+          : inPlace ? `it works in a folder that is on ${host}`
+            : !snapshot.head ? 'its folder is not a git repository with a commit, so its tree cannot be copied'
+              : null;
+    if (!common.fixed) {
+      common.moveTo = (to) => {
+        ranOn = to;
+        retryState(() => { setPeerTarget(taskId, headlessTarget(null), round); dropCommandGrant(taskId, round); }).catch(() => {});
+        const text = composeRequest({ ...reqArgs(), replyVia: 'inline', compact: false, allowCommands: false, host: to, inPlace: false }).text;
+        recordExchange(taskId, { kind: 'request', round, from: orchestrator, fromName: sender?.name, to: peerName, mode, via: 'headless', protocol: PROTOCOL, framing: 'full', movedTo: to, task: a.task, text });
+        return { text };
+      };
+    }
     const startHeadless = async (text) => {
       // A fresh worker is not the unreachable live target, even before its
       // result supplies a session ID. Resumed workers already have an ID.
-      await retryState(() => setPeerTarget(taskId, { harness: peerName, id: common.resumeThreadId ?? null, headless: true, ...(host ? { host } : {}), ...(wantsPersona ? { name: a.persist } : {}) }, round));
+      await retryState(() => setPeerTarget(taskId, headlessTarget(null), round));
       wait = a.wait ?? false;
       if (wait) {
         const result = await cfg.deliverHeadless({ ...common, text });
-        await retryState(() => setPeerTarget(taskId, { harness: peerName, id: result.threadId ?? common.resumeThreadId ?? null, headless: true, ...(host ? { host } : {}), ...(wantsPersona ? { name: a.persist } : {}) }, round));
+        await retryState(() => setPeerTarget(taskId, headlessTarget(result.threadId), round));
         return result;
       }
       // No progress callback: the tool call this belongs to returns now.
-      cfg.deliverHeadless({ ...common, text, background: true, progress: undefined, signal: undefined }).then(
+      const run = cfg.deliverHeadless({ ...common, text, background: true, progress: undefined, signal: undefined });
+      run.then(
         async (r) => {
           await recordMemoryDelivery({ agent: peerName, id: r.threadId ?? common.resumeThreadId }, fellBack || !compact);
-          return settleHeadless({ taskId, round, used: r, persist: wantsPersona ? a.persist : null, cwd, steer: a.steerReply, advisorText: advisorFooter(r) });
+          return settleHeadless({ taskId, round, used: r, persist: wantsPersona ? a.persist : null, cwd, steer: a.steerReply, advisorText: advisorFooter(r), pointer, terse: seenGuide });
         },
         (e) => failHeadless({ taskId, round, mode, error: e, steer: a.steerReply }),
       ).catch((error) => reportBackgroundFailure({ taskId, round, error, steer: a.steerReply }));
-      return { via: 'headless', background: true, deliveryStatus: 'running', statusText: `A fresh headless ${peerName} is running in the background (up to ${Math.round(timeoutMs / 60000)} min); \`magi mail\` holds its reply if delivery fails.` };
+      // The host's worker slots were full: the run waits in a queue (src/slots.mjs)
+      // and starts by itself. The receipt says so, since "running" would be false.
+      const queued = run.admission?.state === 'queued' ? run.admission : null;
+      if (queued) {
+        return { via: 'headless', background: true, deliveryStatus: 'queued', queued: true, queueAhead: queued.ahead, statusText: `QUEUED: this host's worker slots are full (${queued.ahead} run${queued.ahead === 1 ? '' : 's'} ahead). The headless ${peerName} starts by itself when one frees; the reply still arrives as a PEER REPLY turn. \`magi queue first ${taskId}\` moves it to the front${common.fixed ? '' : `; \`magi queue move ${taskId} <host>\` runs it on another machine`}. Its time limit (${Math.round(timeoutMs / 60000)} min) starts then.` };
+      }
+      return { via: 'headless', background: true, deliveryStatus: 'running', statusText: `Headless ${peerName} running (up to ${Math.round(timeoutMs / 60000)} min); \`magi mail\` keeps its reply if delivery fails.` };
     };
     // Set the route and waiter before delivery: a fast live peer may answer
     // before deliverLive returns.
@@ -696,6 +840,7 @@ export function makeEngine(cfg) {
         maxRounds,
         task: a.task,
         context: a.context,
+        projectRules: project.brief,
         independence: a.independence,
         evidenceRequirements: a.evidenceRequirements,
         outputHints: a.outputHints,
@@ -726,7 +871,9 @@ export function makeEngine(cfg) {
     // A headless peer answers inline; there is nothing to wait for.
     if (used.inlineReply !== undefined) {
       if (wait) clearWaiting(taskId, round);
-      await retryState(() => recordReply({ taskId, from: peerName, round, via: used.via, usage: used.usage ?? undefined, statusFrom: used.inlineReply }));
+      // Pointer mode keeps the whole reply in a file and returns a summary; the ledger keeps it either way.
+      const packed = pointer ? packReply({ taskId, round, text: cap(redact(used.inlineReply).text) }) : null;
+      await retryState(() => recordReply({ taskId, from: peerName, round, via: used.via, usage: used.usage ?? undefined, model: used.model, statusFrom: used.inlineReply, ...(packed?.replyFile ? { replyFile: packed.replyFile } : {}) }));
       recordExchange(taskId, { kind: 'reply', round, from: peerName, to: orchestrator, via: used.via, text: used.inlineReply });
       recordAdvice(taskId, round, used.advice);
       // Remember the session this run produced so the next request to the same
@@ -739,14 +886,14 @@ export function makeEngine(cfg) {
         maxRounds,
         snapshot,
         contestants,
-        body: used.inlineReply,
+        body: packed ? packed.body : used.inlineReply,
         via: saved ? `${used.via}:${a.persist}` : used.via,
         threadId: used.threadId ?? saved?.sessionId,
         persona: saved ? { name: saved.name, sessionId: saved.sessionId, runs: saved.runs } : undefined,
         routed: [decision.detail, ...notes].filter(Boolean).join('; ') || undefined,
         advice: used.advice,
         advisorText: advisorFooter(used),
-        advisor: advisorSummary(),
+        advisor: advisorSummary(used),
         debt,
       });
     }
@@ -754,8 +901,11 @@ export function makeEngine(cfg) {
     if (!wait) {
       // The most frequent result Magi returns. `next` leaves out what the
       // fields already say (task, mode, turn, diff).
-      const guide = 'You are not blocking on this. The reply comes back by itself as a PEER REPLY turn; do not poll. Continue the card with kind:"request" and taskId; talk during it with kind:"note". When it ends, check its answered turns and record one kind:"outcome". Delivery is not peer receipt or completion.';
-      const status = (used.statusText ? `\n${used.statusText}` : '') + (writeNote ? `\n[magi] ${writeNote}` : '') + (commandsNote ? `\n[magi] ${commandsNote}` : '');
+      const state = used.queued ? 'Queued, not started yet' : 'Running in the background';
+      const guide = seenGuide
+        ? `${state}; its reply arrives as a PEER REPLY turn.`
+        : `${state}; its reply arrives as a PEER REPLY turn, so do not poll. Continue this card with kind:"request" and its taskId, talk with kind:"note", and record one kind:"outcome" when it ends.`;
+      const status = (used.statusText ? `\n${used.statusText}` : '') + (writeNote ? `\n[magi] ${writeNote}` : '') + (commandsNote ? `\n[magi] ${commandsNote}` : '') + (sharedNote ? `\n[magi] ${sharedNote}` : '') + (snapshot.note ? `\n[magi] ${snapshot.note}` : '');
       return {
         content: [
           {
@@ -767,7 +917,7 @@ export function makeEngine(cfg) {
               debtLine(debt),
           },
         ],
-        structuredContent: { taskId, mode, round, maxRounds, via: used.via, waiting: false, deliveryStatus: used.deliveryStatus ?? 'unconfirmed', next: guide + status + debtLine(debt), diffSha256: snapshot.diffSha256, warning: [used.warning, ...notes].filter(Boolean).join(' ') || undefined,
+        structuredContent: { taskId, mode, round, maxRounds, via: used.via, waiting: false, deliveryStatus: used.deliveryStatus ?? 'unconfirmed', ...(used.queued ? { queued: true, queueAhead: used.queueAhead } : {}), ...(a.ref ? { ref: a.ref } : {}), next: guide + status + debtLine(debt), diffSha256: snapshot.diffSha256, warning: [used.warning, ...notes].filter(Boolean).join(' ') || undefined,
           ...(used.turnId ? { turnId: used.turnId, threadId: used.threadId, messageId: used.messageId, clientId: used.clientId } : {}),
         },
       };
@@ -786,11 +936,13 @@ export function makeEngine(cfg) {
   // A background headless run finished: file its reply as a live peer's is
   // filed, then send it home. The mailbox copy stays if delivery fails;
   // `magi mail` shows it.
-  async function settleHeadless({ taskId, round, used, persist, cwd, steer, advisorText = '' }) {
+  async function settleHeadless({ taskId, round, used, persist, cwd, steer, advisorText = '', pointer = false, terse = false }) {
     const sender = { agent: peerName, name: `headless ${peerName}`, headless: true, approvalMode: used.approvalMode ?? null };
+    let packed = null;
     try {
       if (used.threadId) await retryState(() => setPeerTarget(taskId, { harness: peerName, id: used.threadId, headless: true, ...(used.host ? { host: used.host } : {}), ...(persist ? { name: persist } : {}) }, round));
-      await retryState(() => recordReply({ taskId, from: peerName, round, via: used.via, usage: used.usage ?? undefined, payload: { body: cap(redact(used.inlineReply).text), at: Date.now() } }));
+      packed = pointer ? packReply({ taskId, round, text: cap(redact(used.inlineReply).text) }) : null;
+      await retryState(() => recordReply({ taskId, from: peerName, round, via: used.via, usage: used.usage ?? undefined, model: used.model, payload: { body: cap(redact(used.inlineReply).text), at: Date.now() }, ...(packed?.replyFile ? { replyFile: packed.replyFile } : {}) }));
     } catch (error) {
       await reportBackgroundFailure({ taskId, round, error, reply: used.inlineReply, steer });
       return;
@@ -804,7 +956,7 @@ export function makeEngine(cfg) {
       }
     }
     try {
-      await deliverFiledReply(taskId, round, () => sendHome({ text: composeReply({ taskId, round, from: peerName, sender, body: used.inlineReply + advisorText }), taskId, task: readTask(taskId), sender, steer }));
+      await deliverFiledReply(taskId, round, () => sendHome({ text: composeReply({ taskId, round, from: peerName, sender, terse, body: (packed ? packed.body : used.inlineReply) + advisorText }), taskId, task: readTask(taskId), sender, steer }));
     } catch (error) {
       console.error(`[magi] BACKGROUND_DELIVERY_FAILED task_id=${taskId}: ${error.code ?? 'DELIVERY_FAILED'}: ${redact(error.message).text}. The reply is retained; inspect magi mail --task ${taskId} before retrying.`);
     }
@@ -823,7 +975,7 @@ export function makeEngine(cfg) {
       return;
     }
     const sender = { agent: peerName, name: `headless ${peerName}`, headless: true };
-    const body = `The headless ${peerName} answering task_id=${taskId} (${mode}, round ${round}) failed: ${e.code ?? 'PEER_FAILED'}: ${String(e.message).slice(0, 600)}. The round is closed. Send the request again, or with wait:true to run it inline and see the failure directly.`;
+    const body = `The headless ${peerName} answering task_id=${taskId} (${mode}, round ${round}) failed: ${e.code ?? 'PEER_FAILED'}: ${String(e.message).slice(0, 600)}. The round is closed. ${RUN_NEXT[e.code] ?? 'Send the request again, or with wait:true to run it inline and see the failure directly.'}`;
     try {
       await sendHome({ text: composeNote({ from: peerName, sender, body }), taskId, task: readTask(taskId), sender, steer });
     } catch (error) {
@@ -860,14 +1012,27 @@ export function makeEngine(cfg) {
   }
 
   function rememberDelivery(taskId, round, used, to, at = Date.now(), toRole) {
-    try {
-      recordCardDelivery(taskId, round, {
+    const receipt = {
         to, ...(toRole ? { toRole } : {}), at, deliveryStatus: used?.deliveryStatus ?? (used?.inlineReply !== undefined ? 'received' : 'unconfirmed'), via: used?.via,
         target: used?.target, threadId: used?.threadId,
         clientId: used?.clientId, messageId: used?.messageId, turnId: used?.turnId,
         marker: used?.marker, cursor: used?.cursor,
         transcriptPath: used?.transcriptPath, sessionFile: used?.sessionFile, workerPid: used?.workerPid,
-      });
+    };
+    try {
+      recordCardDelivery(taskId, round, receipt);
+      // A busy receiver reads the message minutes after it was sent, long past
+      // the wait for a confirmation; look again so the ledger says it arrived.
+      if (cfg.laterReceipt) for (const ms of [30_000, 180_000, 900_000]) {
+        setTimeout(async () => {
+          try {
+            const status = await cfg.laterReceipt(receipt);
+            if (!status) return;
+            receipt.deliveryStatus = status;
+            await retryState(() => recordCardDelivery(taskId, round, receipt));
+          } catch { /* the first receipt stands */ }
+        }, ms).unref();
+      }
     } catch (error) {
       console.error(`[magi] DELIVERY_STATE_RECORD_FAILED task_id=${taskId}: ${error.code ?? 'STATE_FAILED'}: ${error.message}. The message was sent; inspect the recipient before retrying.`);
     }
@@ -934,7 +1099,7 @@ export function makeEngine(cfg) {
   // outcome recorded. Empty when there are none.
   function debtLine(debt) {
     if (!debt?.length) return '';
-    return `\n[magi] ${debt.length} earlier card${debt.length === 1 ? '' : 's'} in your session ${debt.length === 1 ? 'is' : 'are'} not reconciled (${debt.join(', ')}): check every answered turn against the source and record one kind:"outcome" per card.`;
+    return `\n[magi] ${debt.length} earlier card${debt.length === 1 ? '' : 's'} not reconciled (${debt.join(', ')}): check each answered turn against the source, then record one kind:"outcome" per card.`;
   }
 
   // Resolves on a reply, or early on a clarifying question from the peer.
@@ -1372,7 +1537,24 @@ export function makeEngine(cfg) {
     const cwd = a.workingDirectory || process.cwd();
     const limit = Math.min(a.limit ?? 20, 50);
     try {
-      const d = await cfg.pickDelivery({ delivery: 'live', target: a.peer, cwd, kind: 'transcript', caller: ctx.sender });
+      // A card's headless worker is not a live session: its conversation is read
+      // from the session the card recorded, running or finished.
+      const card = a.taskId ? readTask(a.taskId) : null;
+      if (a.taskId && !card) throw new BridgeError('UNKNOWN_TASK', `No card ${a.taskId} on this machine.`);
+      if (card && card.peer !== peerName) throw new BridgeError('BAD_REQUEST', `Task ${a.taskId} went to ${card.peer}; read it with ${card.peer}_peer.`);
+      const worker = card?.peerTarget;
+      if (worker?.headless) {
+        if (worker.host) throw new BridgeError('BAD_REQUEST', `Task ${a.taskId}'s worker ran on ${worker.host}; its conversation is there.`);
+        const r = card.rounds.at(-1);
+        const state = r.replied ? 'answered' : r.closedAt ? `ended ${r.closeCode ?? ''}`.trim() : r.queued ? 'queued, not started' : 'running';
+        const lines = worker.id ? (await cfg.workerTranscript({ id: worker.id, cwd: card.cwd }, { limit })).map((line) => ({ ...line, text: redact(line.text).text })) : [];
+        const text = lines.length
+          ? `Last ${lines.length} of the headless ${peerName} worker on ${a.taskId} (${state}):\n` + lines.map((l) => `${l.at ? `${new Date(l.at).toISOString().slice(11, 16)} ` : ''}${l.role === 'assistant' ? peerName : 'request'}: ${l.text}`).join('\n')
+          : `The headless ${peerName} worker on ${a.taskId} (${state}) has said nothing yet${worker.id ? '' : '; its session is not known yet'}. Tool calls are not shown.`;
+        return { content: [{ type: 'text', text }], structuredContent: { transcript: true, taskId: a.taskId, state, sessionId: worker.id ?? null, lines, next: lines.length ? 'Shown so you can see where it is. Reach it with kind:"note" and this taskId.' : text } };
+      }
+      const target = a.peer ?? (worker ? worker.sessionId ?? worker.id ?? worker.name ?? (typeof worker === 'string' ? worker : undefined) : undefined);
+      const d = await cfg.pickDelivery({ delivery: 'live', target, cwd, kind: 'transcript', caller: ctx.sender });
       const s = d.target;
       if (d.mode !== 'live' || !s || typeof s === 'string') throw new BridgeError('NO_LIVE_PEER', `No live ${peerName} session to read. Run kind:"peers" for the names and ids that are reachable.`);
       const lines = (await cfg.transcript(s, { limit })).map((line) => ({ ...line, text: redact(line.text).text }));
@@ -1649,9 +1831,11 @@ export function makeEngine(cfg) {
   // which is what `magi log` reads to say how often the peer is right.
   async function handleOutcome(a) {
     if (!a.taskId) return toolError(new BridgeError('BAD_REQUEST', 'An outcome needs the taskId (the task_id in the reply header) it reconciles.'));
+    const badRef = refProblem(a.ref);
+    if (badRef) return toolError(badRef);
     try {
       const rec = await retryState(() =>
-        recordOutcome({ taskId: a.taskId, from: orchestrator, accepted: a.accepted ?? 0, rejected: a.rejected ?? 0, open: a.open ?? 0, notes: a.body }),
+        recordOutcome({ taskId: a.taskId, from: orchestrator, accepted: a.accepted ?? 0, rejected: a.rejected ?? 0, open: a.open ?? 0, notes: a.body, ref: a.ref }),
       );
       // A settled verdict with notes is the project's most durable knowledge;
       // memory takes it when memory is there.
@@ -1679,6 +1863,8 @@ export function makeEngine(cfg) {
     }
     const last = rec.rounds.at(-1);
     const stopping = a.stop === true;
+    // Still waiting for a worker slot: closing the round takes it out of the queue.
+    const queued = Boolean(last.queued);
     if (last.replied) return toolError(new BridgeError('ALREADY_REPLIED', `Round ${last.round} of task ${a.taskId} was answered; record an outcome instead.`));
     // A round closed earlier can still have a worker running: stop is allowed on it.
     if (last.closedAt && !stopping) return toolError(new BridgeError('ROUND_CLOSED', `Round ${last.round} of task ${a.taskId} is already closed (${last.closeReason}). Nothing more to do; \`magi exchange ${a.taskId}\` shows what was said.`));
@@ -1693,8 +1879,8 @@ export function makeEngine(cfg) {
     }
     if (!stopping) {
       return {
-        content: [{ type: 'text', text: `Round ${last.round} of task_id=${a.taskId} closed as abandoned. A late reply will still be recorded.` }],
-        structuredContent: { taskId: a.taskId, round: last.round, closed: true },
+        content: [{ type: 'text', text: `Round ${last.round} of task_id=${a.taskId} closed as abandoned. ${queued ? 'It was queued for a worker slot and will not start.' : 'A late reply will still be recorded.'}` }],
+        structuredContent: { taskId: a.taskId, round: last.round, closed: true, ...(queued ? { dequeued: true } : {}) },
       };
     }
     // The round is closed first, so the stopped worker's exit cannot be read as a failure to report.
@@ -1705,7 +1891,9 @@ export function makeEngine(cfg) {
         if (e.code !== 'NO_LIVE_PEER') return toolError(new BridgeError(e.code ?? 'STOP_FAILED', `${e.message} Round ${last.round} is closed; the worker may still be running, so try again or stop it by hand.`));
       }
     }
+    if (queued && stop.outcome === 'none') stop = { stopped: false, outcome: 'dequeued' };
     const said = {
+      dequeued: 'it was queued for a worker slot and will not start',
       stopped: 'its headless worker was stopped; no reply will come',
       finishing: 'its headless worker had already answered, so that reply will still be recorded',
       queued: 'the stop is queued for the server that holds the worker and has not been taken yet; check `magi status`',
@@ -1717,9 +1905,19 @@ export function makeEngine(cfg) {
     };
   }
 
+  // The lanes of this host as a caller can use them: state, and what runs on each now.
+  async function handleLanes() {
+    let view;
+    let cooldowns;
+    try { view = laneView(); cooldowns = listCooldowns(); } catch (e) { return toolError(e); }
+    const lines = view.map((l) => `${l.name}: ${l.harness}${l.model ? ` ${l.model}` : ''}, ${l.stateText}, ${l.inFlight} running${l.queued ? `, ${l.queued} queued` : ''}${l.concurrency ? ` of ${l.concurrency}` : ''}${l.onRequest ? ', on request only' : ''}${l.fallback.length ? `, then ${l.fallback.join(' > ')}` : ''}`);
+    const text = view.length ? `Lanes on this host (pass lane:"<name>" to a headless request to the tool for its harness):\n${lines.join('\n')}` : `No lanes are configured on this host (${lanesPath()}); pass model if the user named one.`;
+    return { content: [{ type: 'text', text }], structuredContent: { lanes: view, cooldowns: cooldowns.map((c) => ({ key: c.key, harness: c.harness, model: c.model, until: c.until, source: c.source })) } };
+  }
+
   // Claude Code exposes only structuredContent on success. Keep the contract
   // here so direct engine callers and every adapter see the same guidance.
-  const handlers = { handleRequest, handleReply, handleClarify, handleClarifyAnswer, handleNote, handleNotify, handleSpawn, handleRemember, handleRecall, handleForget, handleWatch, handlePeers, handleTranscript, handleOutcome, handleClose };
+  const handlers = { handleRequest, handleReply, handleClarify, handleClarifyAnswer, handleNote, handleNotify, handleSpawn, handleRemember, handleRecall, handleForget, handleWatch, handlePeers, handleLanes, handleTranscript, handleOutcome, handleClose };
   return Object.fromEntries(Object.entries(handlers).map(([name, handle]) => [name, async (a, ctx = {}) => {
     let origin;
     let sender;

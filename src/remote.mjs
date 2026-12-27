@@ -6,13 +6,13 @@
 // there, the worker runs in a worktree of it, and what it changed comes back
 // as the local branch magi/<taskId>. Magi opens no port: the listener is the
 // operator's sshd. docs/architecture.md, "A headless worker on another machine".
-import { execFileSync } from 'node:child_process';
-import { readFileSync, rmSync, mkdtempSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, mkdtempSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, delimiter, join, resolve } from 'node:path';
 import { BridgeError, runCli } from './exec.mjs';
 import { magiHome } from './state.mjs';
+import { diffRefArgs, untrackedSize, MAX_DIFF_BODY } from './protocol.mjs';
 
 // A different number is refused before preparing, launching or relaying.
 // 2 added every omp run's advisor policy; 3 added remote Codex steer; 4
@@ -20,6 +20,12 @@ import { magiHome } from './state.mjs';
 // cannot safely participate in the new ownership checks.
 export const REMOTE_PROTOCOL = 4;
 const SETUP_TIMEOUT_MS = 120000;
+// The first push of a checkout carries its whole history, which can outlast the
+// setup calls by far; later ones send only what changed.
+const TRANSFER_TIMEOUT_MS = 15 * 60_000;
+const transferMs = () => { const n = Number(process.env.MAGI_REMOTE_TRANSFER_MS); return Number.isFinite(n) && n > 0 ? n : TRANSFER_TIMEOUT_MS; };
+// Untracked files travel with the tree; past this the push would only time out.
+const UNTRACKED_SEND_MAX_BYTES = 1024 * 1024 * 1024;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 // What PowerShell treats as a quote or an expansion: ASCII and typographic
 // single and double quotes, the backtick, and $.
@@ -80,6 +86,16 @@ export function remoteCommand(remote, sub, payload) {
   return [remote.shell === 'powershell' ? '&' : null, quote(remote.shell, remote.node), quote(remote.shell, remote.magi), sub, encodePayload({ path: remote.path, home: remote.home ?? null, ...payload })].filter(Boolean).join(' ');
 }
 
+/** The remote's Magi run with plain arguments (no payload), each quoted for that shell: `magi fleet report`. */
+export function remoteMagiCommand(remote, args) {
+  return [remote.shell === 'powershell' ? '&' : null, quote(remote.shell, remote.node), quote(remote.shell, remote.magi), ...args.map((a) => quote(remote.shell, a))].filter(Boolean).join(' ');
+}
+
+/** The remote's own node with plain arguments, for a script sent on its stdin (`magi deploy-check`). */
+export function remoteNodeCommand(remote, args) {
+  return [remote.shell === 'powershell' ? '&' : null, quote(remote.shell, remote.node), ...args.map((a) => quote(remote.shell, a))].filter(Boolean).join(' ');
+}
+
 // git's own transport commands, run as `git <cmd>` so only `git` itself need
 // be on the remote's ssh PATH (Git for Windows puts git-receive-pack elsewhere).
 const PACK = ['--receive-pack=git receive-pack', '--upload-pack=git upload-pack'];
@@ -123,13 +139,24 @@ async function remoteJson(remote, sub, payload, { signal } = {}) {
   return out;
 }
 
-const git = (cwd, args, env) => execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim();
+// Never synchronous: a snapshot of a large tree would hold every other call of this server.
+async function gitHere(cwd, args, env, { signal } = {}) {
+  const res = await runCli('git', args, { cwd, env: { ...process.env, ...env }, timeoutMs: transferMs(), signal });
+  if (res.exitCode !== 0) throw new Error(res.stderr.trim().slice(0, 300) || `git ${args[0]} exited ${res.exitCode}`);
+  return res.stdout.trim();
+}
 
 // git over the network: asynchronous, bounded and cancellable, so a remote
 // that stops reading cannot hold the server (a synchronous push would block
 // every other call, the run's own timeout included).
 async function gitRemote(cwd, args, env, { signal, what }) {
-  const res = await runCli('git', args, { cwd, env: { ...process.env, ...env }, timeoutMs: SETUP_TIMEOUT_MS, signal });
+  let res;
+  try { res = await runCli('git', args, { cwd, env: { ...process.env, ...env }, timeoutMs: transferMs(), signal }); }
+  catch (e) {
+    // runCli's own words name timeoutMs, which does not limit this step.
+    if (e.code !== 'TIMEOUT') throw e;
+    throw Object.assign(new Error(`the ${what} did not finish in ${Math.round(transferMs() / 60000)} min; the operator can raise MAGI_REMOTE_TRANSFER_MS, and what was sent so far is not resumed`), { what });
+  }
   if (res.exitCode !== 0) throw Object.assign(new Error(res.stderr.trim().slice(0, 300) || `exit ${res.exitCode}`), { what });
   return res.stdout.trim();
 }
@@ -141,22 +168,36 @@ const IDENTITY = { GIT_AUTHOR_NAME: 'magi', GIT_AUTHOR_EMAIL: 'magi@localhost', 
  * This tree as one commit, without touching the index, the stash or HEAD:
  * HEAD plus every tracked change and every untracked file .gitignore allows.
  */
-export function snapshotCommit(cwd) {
+//
+// `store`: a folder that takes the snapshot's objects instead of the repository,
+// where no ref would reach them and they would stay (docs/architecture.md). The
+// push that sends the commit then needs the returned `env` too.
+export async function snapshotCommit(cwd, { signal, store = null } = {}) {
+  const git = (dir, args, env) => gitHere(dir, args, env, { signal });
   let top;
-  try { top = git(cwd, ['rev-parse', '--show-toplevel']); }
-  catch { throw new BridgeError('REMOTE_NEEDS_GIT', `${cwd} is not inside a git repository, and a remote worker gets its copy of the tree by git. Run it from a repository, or drop host.`); }
-  const head = git(top, ['rev-parse', 'HEAD']);
+  try { top = await git(cwd, ['rev-parse', '--show-toplevel']); }
+  catch (e) {
+    if (e.code === 'CANCELLED') throw e;
+    throw new BridgeError('REMOTE_NEEDS_GIT', `${cwd} is not inside a git repository, and a remote worker gets its copy of the tree by git. Run it from a repository, name a folder that is already on that machine as workingDirectory (its absolute path there), or drop host.`);
+  }
+  const loose = await untrackedSize(top, { maxBytes: UNTRACKED_SEND_MAX_BYTES, deadline: Date.now() + SETUP_TIMEOUT_MS });
+  if (loose?.over) throw new BridgeError('TREE_TOO_LARGE', `${top} holds ${loose.files} untracked files${loose.bytes ? ` (${Math.round(loose.bytes / 1024 / 1024)} MB)` : ''}, all of which would be copied to the remote. Add what the worker does not need to .gitignore, or run from a clean git worktree.`);
+  const head = await git(top, ['rev-parse', 'HEAD']);
   const dir = mkdtempSync(join(tmpdir(), 'magi-snapshot-'));
   try {
-    const env = { GIT_INDEX_FILE: join(dir, 'index') };
-    git(top, ['read-tree', 'HEAD'], env);
-    git(top, ['add', '-A'], env);
-    const tree = git(top, ['write-tree'], env);
-    const clean = tree === git(top, ['rev-parse', 'HEAD^{tree}']);
-    const commit = clean ? head : git(top, ['commit-tree', tree, '-p', head, '-m', 'magi: working tree snapshot'], { ...env, ...IDENTITY });
+    const objects = store && {
+      GIT_OBJECT_DIRECTORY: store,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: [resolve(top, await git(top, ['rev-parse', '--git-path', 'objects'])), process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES].filter(Boolean).join(delimiter),
+    };
+    const env = { GIT_INDEX_FILE: join(dir, 'index'), ...objects };
+    await git(top, ['read-tree', 'HEAD'], env);
+    await git(top, ['add', '-A'], env);
+    const tree = await git(top, ['write-tree'], env);
+    const clean = tree === await git(top, ['rev-parse', 'HEAD^{tree}']);
+    const commit = clean ? head : await git(top, ['commit-tree', tree, '-p', head, '-m', 'magi: working tree snapshot'], { ...env, ...IDENTITY });
     // Where in the tree the request was made: the worker starts there too.
-    const rel = git(cwd, ['rev-parse', '--show-prefix']).replace(/\/$/, '');
-    return { top, head, commit, dirty: !clean, rel };
+    const rel = (await git(cwd, ['rev-parse', '--show-prefix'])).replace(/\/$/, '');
+    return { top, head, commit, dirty: !clean, rel, env: objects ?? {} };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -168,20 +209,71 @@ export function snapshotCommit(cwd) {
  * the worker will run in. `magi worker` makes the worktree from the snapshot
  * only when it is not there yet, so a continuation keeps the worker's own edits.
  */
-export async function prepareWorkspace({ remote, taskId, cwd, signal }) {
-  if (signal?.aborted) throw new BridgeError('CANCELLED', 'The request was cancelled before its tree was copied; nothing was sent.');
-  const snap = snapshotCommit(cwd);
+export async function prepareWorkspace(options) {
+  if (options.signal?.aborted) throw new BridgeError('CANCELLED', 'The request was cancelled before its tree was copied; nothing was sent.');
+  const store = mkdtempSync(join(tmpdir(), 'magi-snapshot-'));
+  try { return await pushWorkspace(options, store); }
+  finally { try { rmSync(store, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* the sweep takes it */ } }
+}
+
+async function pushWorkspace({ remote, taskId, cwd, signal }, store) {
+  const snap = await snapshotCommit(cwd, { signal, store });
   const repoKey = `${basename(snap.top).replace(/[^A-Za-z0-9._-]/g, '_')}-${createHash('sha256').update(snap.top).digest('hex').slice(0, 8)}`;
   const ws = await remoteJson(remote, 'workspace', { op: 'prepare', protocol: REMOTE_PROTOCOL, repoKey, taskId }, { signal });
   assertGitPath(remote, ws.repo);
   const via = gitSsh(remote);
   try {
-    await gitRemote(snap.top, ['push', '--quiet', '--force', PACK[0], via.url(ws.repo), `${snap.commit}:refs/magi/${taskId}/snapshot`], via.env, { signal, what: 'push' });
+    // --no-verify: this push is a copy for a worker, not a publication. Without it
+    // the repository's pre-push hook runs on this machine first (one ran cargo
+    // clippy and the tests, and no push finished in time; 30 rounds, 2026-12).
+    await gitRemote(snap.top, ['-c', 'push.followTags=false', '-c', 'push.recurseSubmodules=no', '-c', 'push.gpgSign=false', 'push', '--no-verify', '--quiet', '--force', PACK[0], via.url(ws.repo), `${snap.commit}:refs/magi/${taskId}/snapshot`], { ...via.env, ...snap.env }, { signal, what: 'push' });
   } catch (e) {
     if (e.code === 'CANCELLED') throw e;
     throw new BridgeError('REMOTE_FAILED', `git could not push this tree to remote "${remote.name}" (${String(e.message).slice(0, 300)}). Check that git is on the remote's PATH for ssh commands, then retry.`);
   }
   return { repo: ws.repo, work: ws.work, rel: snap.rel, base: snap.commit, head: snap.head, dirty: snap.dirty, top: snap.top };
+}
+
+/**
+ * Whether a request's workingDirectory names a folder on the remote rather than
+ * one here: absolute as that machine writes paths, and not present on this one.
+ * The worker then works in that folder itself, with no copy made.
+ */
+export function isRemoteFolder(remote, cwd) {
+  const absolute = remote.shell === 'powershell' ? /^[A-Za-z]:[\\/]/.test(cwd) : cwd.startsWith('/');
+  return absolute && !existsSync(cwd);
+}
+
+/**
+ * The git state of a folder on the remote, in repoSnapshot's shape, read by that
+ * machine's git over ssh. A folder that is not a repository has nulls; one that
+ * is not there is refused, before a round is opened.
+ */
+export async function remoteSnapshot({ remote, cwd, diffRef, signal }) {
+  const snap = { cwd, branch: null, head: null, dirty: null, treeSha: null, untracked: null, diffRef: diffRef ?? null, diffSha256: null, diffStat: null, diffBody: null };
+  const run = async (args) => {
+    const command = ['git', '-C', quote(remote.shell, cwd), ...args.map((a) => quote(remote.shell, a))].join(' ');
+    const res = await runCli('ssh', sshArgs(remote, command), { timeoutMs: SETUP_TIMEOUT_MS, signal });
+    if (res.exitCode === 255) throw unreachable(remote, res.stderr);
+    if (res.exitCode !== 0 && /cannot change to/i.test(res.stderr)) throw new BridgeError('BAD_REQUEST', `workingDirectory ${cwd} is neither on this machine nor on ${remote.name}. Give a folder on one of them.`);
+    return res.exitCode === 0 ? res.stdout.replace(/\r\n/g, '\n').trim() : null;
+  };
+  const rev = (await run(['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD']))?.split('\n');
+  if (!rev || rev.length < 2) return snap;
+  [snap.head, snap.branch] = rev;
+  const status = await run(['status', '--porcelain']);
+  if (status !== null) {
+    snap.dirty = status.length > 0;
+    snap.untracked = status.split('\n').filter((l) => l.startsWith('??')).length;
+  }
+  if (!diffRef) return snap;
+  const what = diffRefArgs(diffRef);
+  const body = await run(['diff', '--no-ext-diff', ...what]);
+  if (body === null) return { ...snap, note: `git on ${remote.name} could not diff ${diffRef} in ${cwd}, so the review is not pinned to a diff` };
+  snap.diffSha256 = createHash('sha256').update(body).digest('hex');
+  snap.diffStat = await run(['diff', '--no-ext-diff', '--stat', ...what]);
+  snap.diffBody = body.length <= MAX_DIFF_BODY ? body : null;
+  return snap;
 }
 
 // git's ssh transport quotes the repository path the POSIX way, which a

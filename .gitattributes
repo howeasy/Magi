@@ -1,0 +1,2 @@
+# sh cannot run a CRLF hook.
+.githooks/* text eol=lf

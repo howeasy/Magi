@@ -14,7 +14,7 @@ import { adapter as claudeAdapter } from './claude-adapter.mjs';
 import { adapter as ompAdapter } from './omp-adapter.mjs';
 import { getProviders, recordProviderFailure } from './providers.mjs';
 import { redact } from './protocol.mjs';
-import { confirmClaude, confirmCodex, confirmHeadlessNote, confirmOmp } from './delivery-confirm.mjs';
+import { laterDeliveryStatus } from './delivery-confirm.mjs';
 import { claudeDialogTimeout, claudeReceiptHint } from './claude-dialog.mjs';
 
 export const HARNESSES = { claude: claudeAdapter, codex: codexAdapter, omp: ompAdapter };
@@ -225,7 +225,9 @@ function channelStatusText(channel, now) {
 function describeReceipts(card, now, timeout) {
   for (const receipt of card.deliveries ?? []) {
     if (receipt.to !== 'claude') continue;
-    const text = claudeReceiptHint(receipt, now, timeout);
+    // An outcome on the card means the reply reached its orchestrator.
+    const settled = card.status === 'settled' && receipt.toRole === 'orchestrator';
+    const text = settled ? '' : claudeReceiptHint(receipt, now, timeout);
     if (text) receipt.statusText = text;
     else delete receipt.statusText;
   }
@@ -319,26 +321,7 @@ export async function refreshChannelDeliveries(channels, { now = Date.now() } = 
   for (const channel of channels) {
     for (const card of channel.turns) {
       for (const receipt of card.deliveries ?? []) {
-        // Remote ids refer to that machine's history, never this one's databases or transcripts.
-        if (String(receipt.via ?? '').startsWith('relay:')) continue;
-        const current = receipt.deliveryStatus ?? 'unconfirmed';
-        if (!['queued_unread', 'unconfirmed', 'accepted'].includes(current)) continue;
-        let status;
-        if (String(receipt.via ?? '').startsWith('headless:') && receipt.workerPid && receipt.messageId) {
-          status = await confirmHeadlessNote({ pid: receipt.workerPid, frameId: receipt.messageId, timeoutMs: 0 });
-        } else if (receipt.to === 'codex' && (receipt.clientId || receipt.marker)) {
-          status = await confirmCodex({ threadId: receipt.threadId, clientId: receipt.clientId, marker: receipt.marker, cursor: receipt.cursor, timeoutMs: 0 });
-        } else if (receipt.to === 'claude' && receipt.marker && Number.isFinite(receipt.cursor)) {
-          status = await confirmClaude({ session: receipt.target, transcriptPath: receipt.transcriptPath, cursor: receipt.cursor, marker: receipt.marker, timeoutMs: 0 });
-        } else if (receipt.to === 'omp' && receipt.marker && Number.isFinite(receipt.cursor)) {
-          status = await confirmOmp({ session: receipt.target, sessionFile: receipt.sessionFile, cursor: receipt.cursor, marker: receipt.marker, frameId: receipt.messageId, timeoutMs: 0 });
-        }
-        // queued_unread is progress over a bare write or a desktop acceptance:
-        // a steer found in history but not yet read by the model.
-        if (status === 'received' || status === 'received_mid_turn' || status === 'failed' ||
-          (status === 'queued_unread' && (current === 'unconfirmed' || current === 'accepted'))) {
-          receipt.deliveryStatus = status;
-        }
+        receipt.deliveryStatus = await laterDeliveryStatus(receipt) ?? receipt.deliveryStatus;
       }
       describeReceipts(card, now, timeout);
       if (card.delivery) card.deliveryStatus = card.delivery.deliveryStatus ?? 'unconfirmed';

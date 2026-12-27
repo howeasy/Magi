@@ -461,3 +461,31 @@ test('export metadata cannot inject headers through CR/LF or escape sequences', 
   assert.ok(text.includes('task: task\\\\n\\nfrom: impostor\n'));
   assert.doesNotMatch(text, /\n(?:until: 2099|from: forged|from: impostor)/);
 });
+
+test('MAGI_EMBEDDINGS=off never loads the model, and recall says it is off', async () => {
+  const { ws, mem } = await fresh();
+  process.env.MAGI_EMBEDDINGS = 'off';
+  try {
+    const item = await mem.remember({ body: 'Storage migrations preserve the source.', cwd: ws });
+    const hits = await mem.recall({ query: 'storage', cwd: ws });
+    assert.equal(hits[0].id, item.id);
+    assert.match(hits.embeddingNotice, /MEMORY_KEYWORD_ONLY: local model off on this server \(MAGI_EMBEDDINGS\)\. Recall uses keyword scoring\.$/);
+    assert.equal(embeddingsFor(process.env.MAGI_HOME).loading, null);
+    // The sweep leaves retention to a server with the model, and says nothing.
+    const state = await import('../src/state.mjs');
+    const warned = [];
+    const warn = console.warn;
+    console.warn = (line) => warned.push(String(line));
+    try {
+      state.openRound({ taskId: 'magi-old-card', orchestrator: 'claude', peer: 'codex', mode: 'REVIEW', round: 1, cwd: ws });
+      state.closeRound({ taskId: 'magi-old-card', round: 1, reason: 'abandoned' });
+      const { setRecord } = await import('../src/store.mjs');
+      const card = state.readTask('magi-old-card');
+      card.rounds[0].closedAt = Date.now() - 40 * 86400000;
+      setRecord(state.magiHome(), 'tasks', card.taskId, card);
+      await state.sweep();
+    } finally { console.warn = warn; }
+    assert.equal(state.readTask('magi-old-card').bodiesTrimmedAt, undefined);
+    assert.deepEqual(warned.filter((line) => line.includes('RETENTION_FAILED')), []);
+  } finally { delete process.env.MAGI_EMBEDDINGS; }
+});

@@ -1,11 +1,13 @@
 // Shared task ledger and mailbox. SQLite transactions span every state mutation.
 import { existsSync, mkdirSync, writeFileSync, renameSync, unlinkSync, readdirSync, statSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { redact, redactValue, parseReply } from './protocol.mjs';
 import { database, statement, transaction, getRecord, setRecord, removeRecord, listRecords, assertTestHome } from './store.mjs';
 import { processStartedAt } from '../omp/process-identity.js';
+import { fireHook } from './hooks.mjs';
+import { embeddingsOff } from './embeddings.mjs';
 
 // A round cap keeps two eager agents from looping forever; it is a bound,
 // not a budget. The default per task is small (2, or the mode's own), and
@@ -23,8 +25,9 @@ export const MAX_CLARIFIES_PER_ROUND = 6;
 
 // Resolve the state directory without migrating or renaming legacy trees.
 export function magiHome() {
-  if (process.env.MAGI_TEST_HOME && !process.env.MAGI_HOME) {
-    throw new LedgerError('TEST_HOME_REQUIRED', 'Tests require an explicit isolated MAGI_HOME; refusing the real home.');
+  const testing = process.env.MAGI_TEST_HOME || (process.env.NODE_TEST_CONTEXT && !resolve(homedir()).startsWith(resolve(tmpdir())));
+  if (testing && !process.env.MAGI_HOME) {
+    throw new LedgerError('TEST_HOME_REQUIRED', 'Tests require an isolated MAGI_HOME; refusing the real one. Run npm test, or node --import ./test/helpers/isolated-home.mjs --test <file>.');
   }
   const home = process.env.MAGI_HOME || join(homedir(), '.magi');
   assertTestHome(home);
@@ -151,7 +154,7 @@ function briefOf(task) {
 
 // `allowCommands` on the task is the card's grant, set by its first round;
 // each round records whether it ran with commands (a later round may narrow).
-function openRoundUnlocked({ taskId, orchestrator, peer, mode, round, maxRounds, replyTo, orchestratorTarget, cwd, snapshot, task, liveCard = false, allowWrites = false, allowCommands = false }) {
+function openRoundUnlocked({ taskId, orchestrator, peer, mode, round, maxRounds, replyTo, orchestratorTarget, cwd, snapshot, task, liveCard = false, allowWrites = false, allowCommands = false, commandsWithheld = false, lane = null, ref = null }) {
   const cap = Math.min(maxRounds ?? 2, MAX_ROUNDS_CAP);
   if (!Number.isInteger(round) || round < 1 || !Number.isInteger(cap) || cap < 1) {
     throw new LedgerError('BAD_ROUND', 'round and maxRounds must be positive integers.');
@@ -174,8 +177,10 @@ function openRoundUnlocked({ taskId, orchestrator, peer, mode, round, maxRounds,
       liveCard,
       allowWrites,
       allowCommands,
+      ...(commandsWithheld ? { commandsWithheld: true } : {}),
       ...(liveCard ? { channelExpiresAt: Date.now() + CHANNEL_WINDOW_MS } : {}),
-      rounds: [{ round: 1, openedAt: Date.now(), replied: false, clarifies: 0, snapshot: snapshot ?? null, brief: briefOf(task), ...(allowCommands ? { allowCommands: true } : {}) }],
+      ...(ref ? { ref } : {}),
+      rounds: [{ round: 1, openedAt: Date.now(), replied: false, clarifies: 0, snapshot: snapshot ?? null, brief: briefOf(task), ...(allowCommands ? { allowCommands: true } : {}), ...(lane ? { lane } : {}) }],
     };
     setRecord(magiHome(), 'tasks', taskId, rec);
     return rec;
@@ -222,7 +227,11 @@ function openRoundUnlocked({ taskId, orchestrator, peer, mode, round, maxRounds,
   // Writes, unlike commands, may be granted on a later turn, and the grant stays:
   // a card sent read-only by mistake is fixed once, not on every turn after.
   if (allowWrites && !existing.allowWrites) existing.allowWrites = true;
-  existing.rounds.push({ round, openedAt: Date.now(), replied: false, clarifies: 0, snapshot: snapshot ?? null, brief: briefOf(task), ...(allowCommands ? { allowCommands: true } : {}) });
+  // A refusal of commands stays with the card, as the grant does.
+  if (commandsWithheld) existing.commandsWithheld = true;
+  // An external id (a PR, a fleet task) the caller tagged this card with; a later turn may set or change it.
+  if (ref) existing.ref = ref;
+  existing.rounds.push({ round, openedAt: Date.now(), replied: false, clarifies: 0, snapshot: snapshot ?? null, brief: briefOf(task), ...(allowCommands ? { allowCommands: true } : {}), ...(lane ? { lane } : {}) });
   setRecord(magiHome(), 'tasks', taskId, existing);
   return existing;
 }
@@ -337,8 +346,13 @@ export function rollbackMirrorRound({ taskId, round, attemptId }) {
 // round is the only record that survives the process that failed.
 export const MAX_CLOSE_DETAIL_CHARS = 300;
 
+// Why a round closed that a scheduler wants to hear about at once; a manual
+// close (the orchestrator's own `close`, a stop) is not one of them.
+const HOOK_CLOSES = new Set(['delivery_failed', 'timed_out', 'interrupted']);
+
 export function closeRound({ taskId, round, reason, code, detail, ifOpenedBefore }) {
-  return locked(`task-${taskId}`, () => {
+  let closedNow = null;
+  const rec = locked(`task-${taskId}`, () => {
     const rec = readTask(taskId);
     if (!rec) throw new LedgerError('UNKNOWN_TASK', `No open task ${taskId}. ${NEXT_TASK_HINT}`);
     const current = rec.rounds.find((entry) => entry.round === round);
@@ -349,11 +363,66 @@ export function closeRound({ taskId, round, reason, code, detail, ifOpenedBefore
     if (!current.replied && !current.closedAt) {
       current.closedAt = Date.now();
       current.closeReason = reason;
+      delete current.queued;
       if (code) current.closeCode = String(code);
       if (detail) current.closeDetail = redact(String(detail)).text.slice(0, MAX_CLOSE_DETAIL_CHARS);
       setRecord(magiHome(), 'tasks', taskId, rec);
       recordExchange(taskId, { kind: 'closed', round, from: rec.orchestrator, reason, code: code ? String(code) : undefined, text: detail ? String(detail) : undefined });
+      closedNow = { ...hookFields(rec, current), reason, code: code ? String(code) : null, detail: detail ? String(detail).slice(0, MAX_CLOSE_DETAIL_CHARS) : null };
     }
+    return rec;
+  });
+  // After the lock: a hook is a child process, and nothing here waits on it.
+  if (closedNow && (HOOK_CLOSES.has(reason) || code === 'STALE')) fireHook({ event: code === 'STALE' ? 'round_stale' : `round_${reason}`, ...closedNow });
+  return rec;
+}
+
+// What every hook payload says about the card it concerns.
+function hookFields(rec, round) {
+  return { taskId: rec.taskId, round: round?.round ?? null, mode: rec.mode, peer: rec.peer, orchestrator: rec.orchestrator, cwd: rec.cwd ?? null, ref: rec.ref ?? null, lane: round?.lane?.name ?? null, model: round?.lane?.model ?? null };
+}
+
+// A round waiting for a host slot (src/slots.mjs). The card says so, so a
+// scheduler reading the ledger sees "queued", not a worker that has gone quiet.
+// `queued` is {ahead} while it waits and null once it starts.
+export function markRoundQueued(taskId, round, queued) {
+  return locked(`task-${taskId}`, () => {
+    const rec = readTask(taskId);
+    const current = rec?.rounds.find((entry) => entry.round === round);
+    if (!current || current.replied || current.closedAt) return null;
+    if (queued) current.queued = { since: current.queued?.since ?? Date.now(), ahead: queued.ahead ?? 0 };
+    else if (current.queued) delete current.queued;
+    else return rec;
+    setRecord(magiHome(), 'tasks', taskId, rec);
+    return rec;
+  });
+}
+
+// A round whose run went to another machine, where no worker runs commands. The
+// card's grant goes with it: a continuation follows the worker there, and one
+// that still claimed the grant would be refused.
+export function dropCommandGrant(taskId, round) {
+  return locked(`task-${taskId}`, () => {
+    const rec = readTask(taskId);
+    const current = rec?.rounds.find((entry) => entry.round === round);
+    if (!current || !(rec.allowCommands || current.allowCommands)) return rec;
+    rec.allowCommands = false;
+    delete current.allowCommands;
+    setRecord(magiHome(), 'tasks', taskId, rec);
+    return rec;
+  });
+}
+
+// One try at a round on one lane, kept in order on the round: a lane that
+// failed on a spent limit and the lane that took the work over are both here,
+// so the card says what ran where. `attempt`: {lane, model, outcome, code, resetsAt, note}.
+export function recordAttempt(taskId, round, attempt) {
+  return locked(`task-${taskId}`, () => {
+    const rec = readTask(taskId);
+    const current = rec?.rounds.find((entry) => entry.round === round);
+    if (!current) return null;
+    (current.attempts ??= []).push({ at: Date.now(), ...attempt, ...(attempt.note ? { note: redact(String(attempt.note)).text.slice(0, 200) } : {}) });
+    setRecord(magiHome(), 'tasks', taskId, rec);
     return rec;
   });
 }
@@ -385,7 +454,7 @@ export const MAX_OUTCOME_NOTES_CHARS = 2000;
 
 // `by` names who recorded it when that is not the orchestrator itself (a
 // human at a pane); the log prints it so the tally stays honest.
-export function recordOutcome({ taskId, from, accepted, rejected, open, notes, by }) {
+export function recordOutcome({ taskId, from, accepted, rejected, open, notes, by, ref }) {
   return locked(`task-${taskId}`, () => {
     const rec = readTask(taskId);
     if (!rec) throw new LedgerError('UNKNOWN_TASK', `No task ${taskId}.`);
@@ -395,6 +464,7 @@ export function recordOutcome({ taskId, from, accepted, rejected, open, notes, b
     for (const [k, v] of Object.entries({ accepted, rejected, open })) {
       if (!Number.isInteger(v) || v < 0) throw new LedgerError('BAD_REQUEST', `${k} must be a non-negative integer.`);
     }
+    if (ref) rec.ref = ref;
     rec.outcome = {
       accepted,
       rejected,
@@ -552,12 +622,14 @@ export function unreconciledFor(orchestrator, { cwd, except, session, limit = In
 // One line's worth of facts about a task, for `magi log`.
 export function taskSummary(rec) {
   const last = rec.rounds.at(-1) ?? {};
-  const status = last.replied ? 'replied' : last.closedAt ? `${last.closeReason}${last.closeCode ? ` (${last.closeCode})` : ''}` : Date.now() - last.openedAt > STALE_OPEN_MS ? 'stale' : 'open';
+  const status = last.replied ? 'replied' : last.closedAt ? `${last.closeReason}${last.closeCode ? ` (${last.closeCode})` : ''}` : last.queued ? 'queued' : Date.now() - last.openedAt > STALE_OPEN_MS ? 'stale' : 'open';
   return {
     taskId: rec.taskId,
     mode: rec.mode,
     orchestrator: rec.orchestrator,
     peer: rec.peer,
+    ref: rec.ref ?? null,
+    lane: last.lane?.name ?? null,
     round: `${last.round ?? 0}/${rec.maxRounds}`,
     status,
     // What the peer said about its own turn (resolved, blocked, failed), or null.
@@ -708,11 +780,15 @@ function owedText(peer) {
 
 // Called by the peer side when a reply is submitted.
 export function recordReply(args) {
-  return locked(`task-${args.taskId}`, () => recordReplyUnlocked(args));
+  const rec = locked(`task-${args.taskId}`, () => recordReplyUnlocked(args));
+  // A worker that says it is blocked needs a human or a scheduler now; the hook hears it.
+  const round = rec.rounds.find((r) => r.round === (args.round ?? 1));
+  if (round?.status?.state === 'blocked') fireHook({ event: 'reply_blocked', ...hookFields(rec, round), reason: round.status.reason });
+  return rec;
 }
 
 // `statusFrom`: the reply text when it is not filed as a payload (an inline headless reply).
-function recordReplyUnlocked({ taskId, from, round, payload, via, usage, statusFrom }) {
+function recordReplyUnlocked({ taskId, from, round, payload, via, usage, statusFrom, model, replyFile }) {
   const rec = readTask(taskId);
   if (!rec) throw new LedgerError('UNKNOWN_TASK', `No task ${taskId}: check the task_id against the request header.${owedText(from)} A reply must answer a request that was actually sent.`);
   if (rec.peer !== from) {
@@ -738,6 +814,10 @@ function recordReplyUnlocked({ taskId, from, round, payload, via, usage, statusF
   // carries neither, its session paid for itself.
   if (via) last.via = via;
   if (usage) last.usage = usage;
+  // The model the worker reported running, which a lane or the host's default chose.
+  if (model) last.model = String(model).slice(0, 120);
+  // Pointer mode: where the full text of this round's reply is kept (src/replies.mjs).
+  if (replyFile) last.replyFile = { path: String(replyFile.path), sha256: String(replyFile.sha256), chars: Number(replyFile.chars) };
   // The peer's own STATUS line, kept so `magi log` can say how the round ended
   // without reading the reply again. Absent when it named none: unknown, not success.
   const status = parseReply(payload?.body ?? statusFrom).status;
@@ -1223,10 +1303,11 @@ export function listWorkers() {
 // marked read. ponytail: nothing announces a new notice; a toast in the Claude
 // Code mod would be the upgrade.
 
-export function putNotice({ from, sender, cwd, body, taskId }) {
+export function putNotice({ from, sender, cwd, body, taskId, hook = true }) {
   const id = `n-${randomUUID().slice(0, 8)}`;
   const rec = redactValue({ id, from, sender: sender ?? null, cwd: cwd ?? null, taskId: taskId ?? null, body, at: Date.now(), readAt: null });
   locked('notices', () => setRecord(magiHome(), 'notices', id, rec));
+  if (hook) fireHook({ event: 'notice', noticeId: id, from: rec.from, taskId: rec.taskId, cwd: rec.cwd, body: String(rec.body ?? '').slice(0, 2000) });
   return rec;
 }
 
@@ -1295,11 +1376,12 @@ export function listTasksWithArchive() {
 export const SWEEP_TASKS_PER_RUN = 100;
 
 // Magi's own temporary files: the throwaway git index a diff snapshot uses
-// (magi-index-*), the config folder `magi install` registers through
+// (magi-index-*, and its objects folder), a remote copy's objects
+// (magi-snapshot-*), the config folder `magi install` registers through
 // (magi-register-*) and the config overlay that names one run's advisor model
 // (magi-advisor-*). Each is removed in a `finally`; a process killed mid-way
 // skips that, so every server start removes those older than a day.
-const TEMP_LEFTOVER = /^magi-(index|register|advisor)-/;
+const TEMP_LEFTOVER = /^magi-(index|snapshot|register|advisor)-/;
 function sweepTempLeftovers(now) {
   let names;
   try { names = readdirSync(tmpdir()); } catch { return; }
@@ -1348,6 +1430,12 @@ export function sweep(maxAgeMs = 7 * 24 * 60 * 60 * 1000) {
       const stat = statSync(path);
       if (stat.isFile() && now - stat.mtimeMs > 7 * 86400000) unlinkSync(path);
     } catch { /* Next sweep retries locked files. */ }
+  }
+  // The full replies pointer mode keeps (src/replies.mjs): a month, like closed cards' exchanges.
+  const replies = join(magiHome(), 'replies');
+  if (existsSync(replies)) for (const name of readdirSync(replies)) {
+    const path = join(replies, name);
+    try { if (statSync(path).isFile() && now - statSync(path).mtimeMs > 30 * 86400000) unlinkSync(path); } catch { /* Next sweep retries. */ }
   }
   // Stamped relay events (src/relay.mjs) wait at most RELAY_OUTBOX_DAYS;
   // their apply records live longer, so an expired event cannot be replayed
@@ -1398,6 +1486,8 @@ function closedAt(task) {
 
 const retentionRuns = new Map();
 function trimClosedCards(home, now) {
+  // A summary needs the model; a server without it leaves the work to one with it.
+  if (embeddingsOff()) return Promise.resolve();
   if (retentionRuns.has(home)) return retentionRuns.get(home);
   const run = (async () => {
     const { summarizeCard } = await import('./memory.mjs');

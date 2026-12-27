@@ -34,16 +34,16 @@ function repo(label) {
   return dir;
 }
 
-test('a clean tree snapshots as HEAD\'s tree, from one rev-parse', () => {
+test('a clean tree snapshots as HEAD\'s tree, from one rev-parse', async () => {
   const dir = repo('snapshot clean');
-  const s = repoSnapshot(dir, 'worktree');
+  const s = await repoSnapshot(dir, 'worktree');
   assert.equal(s.treeSha, git(dir, ['rev-parse', 'HEAD^{tree}']));
   assert.equal(s.head, git(dir, ['rev-parse', 'HEAD']));
   assert.equal(s.branch, git(dir, ['rev-parse', '--abbrev-ref', 'HEAD']));
   assert.equal(s.dirty, false);
 });
 
-test('edits, deletions, untracked files and staged-then-edited files give the tree an empty index gives', () => {
+test('edits, deletions, untracked files and staged-then-edited files give the tree an empty index gives', async () => {
   const dir = repo('snapshot dirty');
   writeFileSync(join(dir, 'a.txt'), 'edited, unstaged\n');
   unlinkSync(join(dir, 'c.txt'));
@@ -55,27 +55,27 @@ test('edits, deletions, untracked files and staged-then-edited files give the tr
   git(dir, ['add', 'gone.txt']);
   unlinkSync(join(dir, 'gone.txt'));
   git(dir, ['rm', '-q', '--cached', 'a.txt']); // untracked again, edited on disk
-  const s = repoSnapshot(dir, 'worktree');
+  const s = await repoSnapshot(dir, 'worktree');
   assert.equal(s.treeSha, fromScratch(dir));
   assert.notEqual(s.treeSha, git(dir, ['rev-parse', 'HEAD^{tree}']));
 });
 
-test('the snapshot from a subdirectory and from a linked worktree is the whole tree', () => {
+test('the snapshot from a subdirectory and from a linked worktree is the whole tree', async () => {
   const dir = repo('snapshot sub');
   writeFileSync(join(dir, 'a.txt'), 'edited\n');
-  assert.equal(repoSnapshot(join(dir, 'src'), 'worktree').treeSha, fromScratch(dir));
+  assert.equal((await repoSnapshot(join(dir, 'src'), 'worktree')).treeSha, fromScratch(dir));
   const linked = join(makeWorkspace('snapshot linked'), 'wt');
   git(dir, ['worktree', 'add', '-q', linked]);
   writeFileSync(join(linked, 'c.txt'), 'edited in the linked worktree\n');
-  assert.equal(repoSnapshot(linked, 'worktree').treeSha, fromScratch(linked));
+  assert.equal((await repoSnapshot(linked, 'worktree')).treeSha, fromScratch(linked));
 });
 
-test('an assume-unchanged or skip-worktree edit is still in the tree', () => {
+test('an assume-unchanged or skip-worktree edit is still in the tree', async () => {
   for (const flag of ['--assume-unchanged', '--skip-worktree']) {
     const dir = repo(`snapshot ${flag.slice(2)}`);
     git(dir, ['update-index', flag, 'c.txt']);
     writeFileSync(join(dir, 'c.txt'), 'edited behind the flag\n');
-    const s = repoSnapshot(dir, 'worktree');
+    const s = await repoSnapshot(dir, 'worktree');
     assert.equal(s.treeSha, fromScratch(dir), flag);
     assert.notEqual(s.treeSha, git(dir, ['rev-parse', 'HEAD^{tree}']), `${flag} hides nothing from the snapshot`);
   }
@@ -83,7 +83,7 @@ test('an assume-unchanged or skip-worktree edit is still in the tree', () => {
 
 // Guards the copy's mtime on Linux; Windows' CopyFile keeps it unasked, so
 // there this passes either way.
-test('a racily clean entry is re-hashed, as git would re-hash it in the real index', () => {
+test('a racily clean entry is re-hashed, as git would re-hash it in the real index', async () => {
   const dir = repo('snapshot racy');
   const file = join(dir, 'c.txt');
   const index = git(dir, ['rev-parse', '--git-path', 'index']);
@@ -100,11 +100,11 @@ test('a racily clean entry is re-hashed, as git would re-hash it in the real ind
   // it first: the copy is the racy index exactly as git left it.
   writeFileSync(join(dir, `${index}.lock`), '');
   try {
-    assert.equal(repoSnapshot(dir, 'worktree').treeSha, fromScratch(dir));
+    assert.equal((await repoSnapshot(dir, 'worktree')).treeSha, fromScratch(dir));
   } finally { unlinkSync(join(dir, `${index}.lock`)); }
 });
 
-test('a split index is not copied; its tree is built from HEAD', () => {
+test('a split index is not copied; its tree is built from HEAD', async () => {
   const dir = repo('snapshot split');
   git(dir, ['update-index', '--split-index']);
   const shared = () => readdirSync(join(dir, '.git')).filter((n) => n.startsWith('sharedindex.')).sort();
@@ -113,20 +113,20 @@ test('a split index is not copied; its tree is built from HEAD', () => {
   git(dir, ['status', '--porcelain']);
   const before = shared();
   assert.ok(before.length > 0);
-  assert.equal(repoSnapshot(dir, 'worktree').treeSha, fromScratch(dir));
+  assert.equal((await repoSnapshot(dir, 'worktree')).treeSha, fromScratch(dir));
   assert.deepEqual(shared(), before, 'the snapshot leaves the repository\'s shared index files alone');
 });
 
-test('a repository with no index file yet still snapshots', () => {
+test('a repository with no index file yet still snapshots', async () => {
   const dir = repo('snapshot no index');
   unlinkSync(join(dir, '.git', 'index'));
   writeFileSync(join(dir, 'a.txt'), 'edited\n');
   // git status rebuilds nothing here; every committed file reads as deleted
   // and untracked, but the tree is still the working tree.
-  assert.equal(repoSnapshot(dir, 'worktree').treeSha, fromScratch(dir));
+  assert.equal((await repoSnapshot(dir, 'worktree')).treeSha, fromScratch(dir));
 });
 
-test('a force-added ignored file is in the tree, as it would be in the next commit', () => {
+test('a force-added ignored file is in the tree, as it would be in the next commit', async () => {
   const dir = repo('snapshot ignored');
   writeFileSync(join(dir, '.gitignore'), '*.log\n');
   git(dir, ['add', '.gitignore']);
@@ -134,7 +134,10 @@ test('a force-added ignored file is in the tree, as it would be in the next comm
   writeFileSync(join(dir, 'kept.log'), 'force-added\n');
   git(dir, ['add', '-f', 'kept.log']);
   writeFileSync(join(dir, 'other.log'), 'ignored\n');
-  const tree = repoSnapshot(dir, 'worktree').treeSha;
+  const tree = (await repoSnapshot(dir, 'worktree')).treeSha;
+  // The snapshot keeps no objects, so the same tree is made here to be read.
+  git(dir, ['add', '-A']);
+  assert.equal(git(dir, ['write-tree']), tree);
   const names = git(dir, ['ls-tree', '--name-only', tree]).split(/\r?\n/);
   assert.ok(names.includes('kept.log'));
   assert.ok(!names.includes('other.log'));

@@ -281,6 +281,9 @@ function openCards(tasks, now) {
         turn: question ? 'orchestrator' : 'peer',
         openedAt: last.openedAt ?? null,
         questionAt: typeof question?.at === 'number' ? question.at : null,
+        ...(t.ref ? { ref: clip(t.ref, 120) } : {}),
+        ...(last.lane?.name ? { lane: clip(last.lane.name, 32) } : {}),
+        ...(last.queued ? { queued: true } : {}),
       },
     });
   }

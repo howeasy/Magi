@@ -12,7 +12,7 @@
 //   purpose?:    (session) => string | null       read on demand when a session carries none
 //   steerTarget?: async (target) => id            a harness whose steer needs an explicit, resolved target
 //   headless:    { bin, args({allowWrites, allowCommands, resumeThreadId, cwd, model, advisor, advisorConfig}), parse(stdout) => {message, sessionId, errors, usage?, advice?, model?} }
-//   advisor?:    { defaultOn() => bool, plan({model, resuming}) => {ok, model, ...}|{ok:false, code, message}, overlay(model) => {path, cleanup}, describe(plan, workerModel) => text }
+//   advisor?:    { defaultOn() => bool, plan({model, resuming}) => {ok, model, ...}|{ok:false, code, message}, overlay(model) => {path, cleanup}, watched(sessionId, since) => {reviews, failed, error?}|null, describe(plan, workerModel, watched) => text }
 //                a reviewer the harness ships (omp's); the engine asks it which model, never names one
 //                or, for a peer that takes notes while it works, channel({send, finish, receipt}, {allowWrites, allowCommands, resumeThreadId, cwd, model}) => session
 //                in place of parse (src/worker-channel.mjs; ompRpcSession, claudeStreamSession and codexAppServerSession are the examples)
@@ -23,11 +23,13 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
-import { makeEngine, toolError, makeProgress, selfName } from './peer.mjs';
+import { makeEngine, toolError, makeProgress, selfName, OMP_ORIGIN_HINT } from './peer.mjs';
 import { z } from 'zod';
 import { peerInputSchema, peerToolDescription } from './peer-schema.mjs';
-import { runCli, killTrackedChildren, classifyFailure, looksLikeAuthFailure, looksLikeCapacity, authError, BridgeError, timeoutLimit, timeoutError, cancelledError, stoppedError, HEARTBEAT_MS } from './exec.mjs';
-import { composeWrapUp, composeCapacityRetry } from './protocol.mjs';
+import { runCli, killTrackedChildren, classifyFailure, looksLikeAuthFailure, looksLikeCapacity, authError, spentError, BridgeError, timeoutLimit, timeoutError, cancelledError, stoppedError, HEARTBEAT_MS } from './exec.mjs';
+import { looksLikeSpentLimit } from './quota.mjs';
+import { coolProvider, cooldownOf } from './lanes.mjs';
+import { composeWrapUp, composeCapacityRetry, repoSnapshot } from './protocol.mjs';
 import { runChannel, deliverHeadlessNote, stopHeadlessWorker, beginRetryWait, endRetryWait } from './worker-channel.mjs';
 import { resolveOrigin, deliverReplyToOrigin } from './transport.mjs';
 import { relayCall, relayTo, localAddress, queueRelayEvent, setRelayEventHandler, deliverWorkerMessage, pushFiles, pullFiles } from './relay.mjs';
@@ -35,14 +37,16 @@ import { FILES_OFF_HINT, filesBlock, fileMeta, filesEnabled } from './artifacts.
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { codexCaller, traceCodexCaller } from './mcp-caller.mjs';
-import { sweep, autoReconcile, registerWorker, unregisterWorker, recordWorkerChild, retryState, sameSession, ownProcessStartedAt, readTask, listTasks, magiHome, withStateLock } from './state.mjs';
+import { sweep, autoReconcile, registerWorker, unregisterWorker, recordWorkerChild, retryState, sameSession, ownProcessStartedAt, readTask, listTasks, magiHome, withStateLock, markRoundQueued, recordAttempt, closeRound, putNotice } from './state.mjs';
+import { slotConfig, poolsFor, admit, waitForSlot, release as releaseSlot, reapOrphans } from './slots.mjs';
 import { getRecord, setRecord, removeRecord } from './store.mjs';
 import { workerWrapper, workerEnv, WRAPPER_ENV } from './worker-wrapper.mjs';
-import { remoteConfig, prepareWorkspace, collectWorkspace, remoteFooter, remoteCommand, sshArgs, unreachable, REMOTE_PROTOCOL } from './remote.mjs';
+import { remoteConfig, prepareWorkspace, collectWorkspace, remoteFooter, remoteCommand, sshArgs, unreachable, isRemoteFolder, REMOTE_PROTOCOL } from './remote.mjs';
 import { STATE_BATCH } from './remote-worker.mjs';
 import { processStartedAtAsync } from '../omp/process-identity.js';
 import { resolve } from 'node:path';
 import { spawnPeer } from './spawn.mjs';
+import { laterDeliveryStatus } from './delivery-confirm.mjs';
 import { transcriptTail, lastSaid, compactionAt, transcriptPosition } from './transcript.mjs';
 import { getProviders, providerEnabled, recordProviderHealth, recordProviderFailure } from './providers.mjs';
 
@@ -179,10 +183,22 @@ function remoteGate(session, seen) {
 // `advisor` is the plan for the adapter's own reviewer ({ model }), or null.
 // `host` names a remote in remotes.json: the same run, with the worker on that
 // machine behind ssh (src/remote.mjs) and everything else here.
-export async function runHeadless(adapter, { text, cwd, allowWrites, allowCommands = false, resumeThreadId, model, advisor = null, timeoutMs, progress, taskId, round, signal, host = null }) {
+export async function runHeadless(adapter, { text, cwd, allowWrites, allowCommands = false, withholdCommands = false, resumeThreadId, model, advisor = null, timeoutMs, progress, taskId, round, signal, onSession, host = null, lane = null }) {
   // Admission is checked at dispatch; disabling later cannot strand this work.
   const observedAt = Date.now();
-  const { bin, args, parse, channel, retryStartup } = adapter.headless;
+  const { bin, args, parse, retryStartup } = adapter.headless;
+  // The worker's session id, told once it is known rather than when the run ends.
+  const channel = adapter.headless.channel && ((io, launch) => {
+    const session = adapter.headless.channel(io, launch);
+    if (!onSession) return session;
+    const line = session.line;
+    let told = null;
+    session.line = (frame) => {
+      line.call(session, frame);
+      if (session.sessionId && session.sessionId !== told) onSession(told = session.sessionId);
+    };
+    return session;
+  });
   const remote = host ? remoteConfig(host) : null;
   if (remote && !channel) throw new BridgeError('BAD_REQUEST', `A ${adapter.peer} worker cannot run on another machine: it is not held on a channel. Drop host.`);
   // The operator's wrapper, validated at startup; the engine refused
@@ -219,19 +235,22 @@ export async function runHeadless(adapter, { text, cwd, allowWrites, allowComman
   // The remote worktree this run works in, and what came back from it.
   let workspace = null;
   let collected = null;
+  let remoteWithheld = false;
   try {
-    if (remote) {
+    // A folder that is already on the remote is worked in as it is: nothing is copied there or fetched back.
+    const inPlace = remote && isRemoteFolder(remote, cwd) ? cwd : null;
+    if (remote && !inPlace) {
       if (progress) progress(`copying this tree to ${host}`);
       workspace = await prepareWorkspace({ remote, taskId, cwd, signal });
     }
     // Every run of a harness with an advisor gets its overlay (on or off, and
     // the model when on). A remote worker's is written there, by `magi worker`.
-    overlay = adapter.advisor && !remote ? await adapter.advisor.overlay(advisor?.model ?? null, { cwd }) : null;
+    overlay = adapter.advisor && !remote ? await adapter.advisor.overlay(advisor?.model ?? null, { cwd, allowCommands: allowWrites && allowCommands }) : null;
     // For a remote worker these are only read here (the approval mode); the
     // remote builds its own from the same adapter.
     // The worker starts where the request was made, inside its copy of the tree.
-    const workCwd = workspace ? (workspace.rel ? `${workspace.work}/${workspace.rel}` : workspace.work) : null;
-    const launchArgs = args({ allowWrites, allowCommands, resumeThreadId, cwd: workCwd ?? cwd, model, advisor: Boolean(advisor), advisorConfig: overlay?.path });
+    const workCwd = workspace ? (workspace.rel ? `${workspace.work}/${workspace.rel}` : workspace.work) : inPlace;
+    const launchArgs = args({ allowWrites, allowCommands, withholdCommands, resumeThreadId, cwd: workCwd ?? cwd, model, advisor: Boolean(advisor), advisorConfig: overlay?.path });
     const approvalAt = launchArgs.indexOf('--approval-mode');
     const approvalMode = approvalAt < 0 ? null : launchArgs[approvalAt + 1];
     const env = {
@@ -246,16 +265,17 @@ export async function runHeadless(adapter, { text, cwd, allowWrites, allowComman
     if (remote) {
       // The same channel session, over ssh; the remote's run settings (Codex
       // reads cwd from here) name the remote worktree.
-      const launch = { allowWrites, allowCommands: false, resumeThreadId, cwd: workCwd, model };
-      const payload = { protocol: REMOTE_PROTOCOL, allowWrites, resumeThreadId: resumeThreadId ?? null, model: model ?? null, advisorModel: advisor?.model ?? null, workspace: { repo: workspace.repo, work: workspace.work, rel: workspace.rel ?? '', taskId } };
+      const launch = { allowWrites, allowCommands: false, withholdCommands, resumeThreadId, cwd: workCwd, model };
+      const payload = { protocol: REMOTE_PROTOCOL, allowWrites, withholdCommands, resumeThreadId: resumeThreadId ?? null, model: model ?? null, advisorModel: advisor?.model ?? null, ...(inPlace ? { cwd: inPlace } : { workspace: { repo: workspace.repo, work: workspace.work, rel: workspace.rel ?? '', taskId } }) };
       const seen = { hello: null };
       // ponytail: no capacity retry for a remote worker (its workspace and
       // session are on that machine); the wrap-up note does cross the channel.
-      ({ parsed, ...res } = await runChannel({ name: label, spawn: 'ssh', args: sshArgs(remote, remoteCommand(remote, `worker ${adapter.peer}`, payload)), text, cwd, env, timeoutMs, signal, progress, taskId, onSpawn, wrapUp, open: (io) => remoteGate(channel(io, launch), seen) }));
+      ({ parsed, ...res } = await runChannel({ name: label, spawn: 'ssh', args: sshArgs(remote, remoteCommand(remote, `worker ${adapter.peer}`, payload)), text, cwd: inPlace ? process.cwd() : cwd, env, timeoutMs, signal, progress, taskId, onSpawn, wrapUp, open: (io) => remoteGate(channel(io, launch), seen) }));
       if (!seen.hello) {
         if (res.exitCode === 255) throw unreachable(remote, res.stderr);
         throw new BridgeError('REMOTE_FAILED', `${remote.magi} on remote "${host}" did not start a worker (exit ${res.exitCode}: ${res.stderr.trim().slice(0, 400) || 'no output'}). Check that it is a Magi with \`magi worker\` and that "node" in remotes.json runs there.`);
       }
+      remoteWithheld = seen.hello.commandsWithheld === true;
       if (!seen.hello.ok) throw new BridgeError(seen.hello.code ?? 'REMOTE_FAILED', `On remote "${host}": ${seen.hello.message}`);
     } else if (channel) {
       // Held open, so a note on this taskId reaches it while it works. A
@@ -272,8 +292,8 @@ export async function runHeadless(adapter, { text, cwd, allowWrites, allowComman
       for (;;) {
         const remaining = deadline - Date.now();
         if (remaining <= 0) throw timeoutError(bin, limit);
-        const launch = { allowWrites, allowCommands, resumeThreadId: resumeId, cwd, model };
-        const attemptArgs = capacityRetries ? args({ allowWrites, allowCommands, resumeThreadId: resumeId, cwd, model, advisor: Boolean(advisor), advisorConfig: overlay?.path }) : launchArgs;
+        const launch = { allowWrites, allowCommands, withholdCommands, resumeThreadId: resumeId, cwd, model };
+        const attemptArgs = capacityRetries ? args({ allowWrites, allowCommands, withholdCommands, resumeThreadId: resumeId, cwd, model, advisor: Boolean(advisor), advisorConfig: overlay?.path }) : launchArgs;
         ({ parsed, ...res } = await runChannel({ name: bin, args: attemptArgs, text: runText, cwd, env, timeoutMs: remaining, signal, progress, taskId, wrapper, onSpawn, wrapUp, open: (io) => channel(io, launch) }));
         if (!startupRetried && retryStartup?.({ ...res, parsed })) {
           startupRetried = true;
@@ -283,12 +303,15 @@ export async function runHeadless(adapter, { text, cwd, allowWrites, allowComman
         }
         // The provider had no room for the turn: wait and try again inside
         // this round, while enough of its time is left for a real attempt.
+        // So is a connection the harness gave up on (parsed.kind 'dropped'): the
+        // retry resumes the session, so what was done is kept.
         const failed = [...parsed.errors, res.exitCode !== 0 ? res.stderr : ''].join('; ');
-        if (parsed.message || !looksLikeCapacity(failed) || capacityRetries >= capacityRetryLimit()) break;
+        const again = parsed.kind ? ['capacity', 'dropped'].includes(parsed.kind) : !parsed.message && looksLikeCapacity(failed);
+        if (!again || capacityRetries >= capacityRetryLimit()) break;
         const wait = capacityRetryDelayMs(capacityRetries);
         if (deadline - Date.now() < wait + CAPACITY_MIN_ATTEMPT_MS) break;
         capacityRetries++;
-        progress?.(`${bin}'s model provider is at capacity; retry ${capacityRetries} of ${capacityRetryLimit()} in ${Math.round(wait / 1000)}s`);
+        progress?.(`${bin}'s model provider ${parsed.kind === 'dropped' ? 'dropped the connection' : 'is at capacity'}; retry ${capacityRetries} of ${capacityRetryLimit()} in ${Math.round(wait / 1000)}s`);
         // No run is held during the wait, so a note or a stop for the card has
         // nothing to reach: the wait is registered, a note is refused saying
         // why, and a stop ends the retry.
@@ -314,28 +337,38 @@ export async function runHeadless(adapter, { text, cwd, allowWrites, allowComman
     }
     if (res.exitCode !== 0) throw classifyFailure(bin, { stderr: res.stderr, errors: parsed.errors, exitCode: res.exitCode });
     if (parsed.errors.length) {
-      if (looksLikeAuthFailure(parsed.errors.join('; '))) throw authError(bin, parsed.errors.join('; '));
+      const said = parsed.errors.join('; ');
+      if (looksLikeAuthFailure(said)) throw authError(bin, said);
+      if (parsed.kind === 'spent' || looksLikeSpentLimit(said)) throw spentError(bin, said);
       // A channel that stopped the run itself names why (APPSERVER_TIMEOUT, PROTOCOL_ERROR).
-      throw new BridgeError(parsed.code ?? 'PEER_FAILED', parsed.errors.join('; '));
+      throw new BridgeError(parsed.code ?? 'PEER_FAILED', said);
     }
     if (!parsed.message) throw new BridgeError('EMPTY_REPLY', `${bin} returned no assistant message.`);
     // An auth error in an otherwise successful CLI response is not a reply.
     if (looksLikeAuthFailure(parsed.message) && parsed.message.length < 400) throw authError(bin, parsed.message);
+    // So is a spent limit reported as the answer (Claude prints "You've hit your limit" and exits 0).
+    if (looksLikeSpentLimit(parsed.message) && parsed.message.length < 400) throw spentError(bin, parsed.message);
     // A writing remote worker's edits come home as a branch. A failed fetch
     // costs the footer, never the reply: the work is still committed there.
     let footer = '';
-    if (remote && allowWrites) {
+    if (withholdCommands && remote && adapter.peer === 'codex' && !remoteWithheld) {
+      footer = `\n\n[magi] The Magi on ${host} is older than allowCommands:false for Codex: this worker could run shell commands in Codex's own sandbox. Update it with magi install there.`;
+    }
+    if (inPlace) {
+      footer += `\n\n[magi] The worker ran on ${host}, in ${inPlace} itself${allowWrites ? '; its edits are there, uncommitted unless it says otherwise' : ', read-only'}.`;
+    } else if (remote && allowWrites) {
       try {
         if (progress) progress(`fetching the worker's changes from ${host}`);
         collected = await collectWorkspace({ remote, taskId, round, workspace, signal });
-        footer = remoteFooter(host, collected);
+        footer += remoteFooter(host, collected);
       } catch (e) {
-        footer = `\n\n[magi] ${e.code}: ${e.message}`;
+        footer += `\n\n[magi] ${e.code}: ${e.message}`;
       }
     } else if (remote) {
-      footer = `\n\n[magi] The worker ran on ${host}, read-only, in a copy of this tree at ${workspace.base.slice(0, 12)}${workspace.dirty ? ' (HEAD plus uncommitted changes)' : ''}.`;
+      footer += `\n\n[magi] The worker ran on ${host}, read-only, in a copy of this tree at ${workspace.base.slice(0, 12)}${workspace.dirty ? ' (HEAD plus uncommitted changes)' : ''}.`;
     }
-    reply = { inlineReply: parsed.message, via: 'headless', threadId: parsed.sessionId, usage: parsed.usage ?? null, approvalMode, ...(capacityRetries ? { capacityRetries } : {}), ...(res.wrapUpSent ? { wrapUp: true } : {}), ...(allowCommands ? { allowCommands: true } : {}), ...(parsed.advice?.length ? { advice: parsed.advice } : {}), ...(advisor && parsed.model ? { workerModel: parsed.model } : {}), ...(remote ? { host, remoteFooter: footer, ...(collected?.changed ? { branch: collected.branch, commit: collected.commit } : {}) } : {}) };
+    const modelNote = parsed.modelNote ?? (model || resumeThreadId ? null : adapter.headless.modelNote?.(res.stderr));
+    reply = { inlineReply: parsed.message, via: 'headless', threadId: parsed.sessionId, ...(modelNote ? { modelNote } : {}), usage: parsed.usage ?? null, approvalMode, ...(parsed.model ? { model: parsed.model } : {}), ...(capacityRetries ? { capacityRetries } : {}), ...(res.wrapUpSent ? { wrapUp: true } : {}), ...(allowCommands ? { allowCommands: true } : {}), ...(parsed.advice?.length ? { advice: parsed.advice } : {}), ...(advisor && parsed.model ? { workerModel: parsed.model } : {}), ...(advisor ? { advisorTurns: remote ? null : adapter.advisor.watched?.(parsed.sessionId, observedAt) ?? null } : {}), ...(remote ? { host, remoteFooter: footer, ...(collected?.changed ? { branch: collected.branch, commit: collected.commit } : {}) } : {}) };
   } catch (e) {
     if (capacityRetries && e instanceof BridgeError && !['CANCELLED', 'STOPPED_BY_ORCHESTRATOR'].includes(e.code)) {
       const times = `${capacityRetries} time${capacityRetries === 1 ? '' : 's'}`;
@@ -345,6 +378,10 @@ export async function runHeadless(adapter, { text, cwd, allowWrites, allowComman
     }
     // Provider health is this machine's; a remote's failure says nothing about it.
     if (!remote) recordProviderFailure(adapter.peer, e, observedAt);
+    // A spent usage limit cools the provider for every server on this host (src/lanes.mjs).
+    if (!remote && e.code === 'QUOTA_SPENT') {
+      try { coolProvider({ harness: adapter.peer, model: model ?? null, resetsAt: e.detail?.resetsAt ?? null, text: e.detail?.text ?? e.message, lane: lane?.name ?? null }); } catch { /* the failure itself is what matters */ }
+    }
     // The remedy in a harness's error ("run omp login") is for that machine.
     if (remote && e instanceof BridgeError && !/^REMOTE_|^UNKNOWN_HOST$/.test(e.code ?? '')) {
       e.message += ` (This worker ran on remote "${host}": fix it there, over \`ssh ${remote.ssh.join(' ')}\`.`;
@@ -425,7 +462,7 @@ export function makePickDelivery(adapter) {
     const sameHarness = peer === 'omp' && caller?.agent === peer;
     if (sameHarness) {
       if (caller.identityVerified !== true || sameSession(caller, caller) !== true) {
-        throw new BridgeError('AMBIGUOUS_ORIGIN', 'OMP-to-OMP selection requires the verified caller session. Restart Magi from the registered OMP session.');
+        throw new BridgeError('AMBIGUOUS_ORIGIN', `OMP-to-OMP selection requires the verified caller session. ${OMP_ORIGIN_HINT}`);
       }
       const isOther = (session) => sameSession(caller, { agent: peer, ...session }) === false &&
         !(caller.pid != null && caller.pid === session.pid);
@@ -501,24 +538,161 @@ export async function sendLive(adapter, { to, text, name = 'magi send' }) {
 // Hosts whose replies already land at the next step boundary: no steer channel.
 const NO_STEER_HOSTS = new Set(['claude']);
 
-// Combined adapters share one server process and one background allowance.
-let backgroundRuns = 0;
-function deliverHeadless(adapter, options) {
+// A headless run takes a host-wide slot (src/slots.mjs) for each pool it is in:
+// every Magi server on the machine shares the caps, not each its own count.
+// A full host queues the run, up to MAGI_QUEUE_DEPTH, instead of refusing it;
+// the returned promise carries `admission` ({state, ahead}) so the receipt can
+// say "queued". A run in no pool (an inline read-only review) takes none.
+//
+// `fixed` on the record says why the run cannot go to another machine, null
+// when it can (requestMove). A record without it is an older server's, which
+// would never look at a move.
+function slotFor(adapter, options, config) {
+  const pools = poolsFor({ background: options.background, allowWrites: options.allowWrites, lane: options.lane?.name, laneConcurrency: options.lane?.concurrency, host: options.host }, config);
+  if (!Object.keys(pools).length) return null;
+  const taskId = options.taskId ?? `anon-${randomUUID().slice(0, 8)}`;
+  const round = options.round ?? 1;
+  const admission = admit({ taskId, round, pools, queueDepth: config.queueDepth, meta: { harness: adapter.peer, model: options.model ?? null, lane: options.lane?.name ?? null, ref: options.ref ?? null, fixed: options.fixed === undefined ? 'its request cannot be written again for another machine' : options.fixed } });
+  return { pools, admission, taskId, round };
+}
+
+async function runInSlot(adapter, options, config, slot) {
   // The files a request carries reach the worker's machine inside the
-  // admitted run, so the cap below still refuses before anything starts.
+  // admitted run, so the cap still refuses before anything starts.
   const run = () => (options.files?.length
     ? filesFor(options.host, options.files).then((block) => runHeadless(adapter, { ...options, text: options.text + block }))
     : runHeadless(adapter, options));
-  if (!options.background) return run();
-  const cap = Number(process.env.MAGI_MAX_BACKGROUND ?? 4);
-  if (!Number.isInteger(cap) || cap < 1) {
-    throw new BridgeError('BAD_CONFIG', 'MAGI_MAX_BACKGROUND must be a positive integer. Set it to 4 and restart the Magi server.');
+  if (!slot) return run();
+  const { admission, pools, taskId, round } = slot;
+  // Changed in place: the run, a lane failover after it and the card must all
+  // see the machine the worker is really on.
+  const move = {
+    poolsOn: (host) => poolsFor({ host }, config),
+    onMove: (host) => {
+      Object.assign(options, options.moveTo(host), { host, allowCommands: false, fixed: 'it was already moved' });
+      options.progress?.(`moved to ${host}`);
+    },
+  };
+  // A close (this server's, another's or the CLI's) has no process to stop
+  // while the run is queued, so the queued run reads its own round. The code is
+  // the stop's: the orchestrator asked, so nothing is reported back.
+  const stillWanted = () => {
+    let card;
+    try { card = readTask(taskId); } catch { return; }   // a busy ledger: the next poll reads it
+    if (card?.rounds.find((r) => r.round === round)?.closedAt) {
+      throw new BridgeError('STOPPED_BY_ORCHESTRATOR', `Round ${round} of task ${taskId} was closed while it waited for a worker slot; nothing ran.`);
+    }
+  };
+  try {
+    if (admission.state === 'queued') {
+      try { markRoundQueued(taskId, round, { ahead: admission.ahead }); } catch { /* the card just does not say so */ }
+      options.progress?.(`queued for a worker slot on this host (${admission.ahead} ahead)`);
+      await waitForSlot({ key: admission.key, pools, waitMs: config.queueWaitMs, pollMs: config.pollMs, signal: options.signal, check: stillWanted, ...(options.moveTo ? move : {}), onTick: (n) => options.progress?.(`queued for a worker slot on this host (${n} ahead)`) });
+      stillWanted();
+      try { markRoundQueued(taskId, round, null); } catch { /* as above */ }
+    }
+    return await run();
+  } finally {
+    releaseSlot(admission.key);
   }
-  if (backgroundRuns >= cap) {
-    throw new BridgeError('BACKGROUND_LIMIT', `This server already has ${cap} background headless runs. Wait for one to finish, use wait:true, or raise MAGI_MAX_BACKGROUND and restart the harness.`);
+}
+
+// The working tree's identity (HEAD and the hash of everything in it, untracked
+// files included), or null where that cannot be known (not a git tree,
+// or one whose snapshot is partial).
+async function treeState(cwd) {
+  const s = await repoSnapshot(cwd);
+  return s.treeSha && !s.note ? `${s.head}:${s.treeSha}` : null;
+}
+
+// A laned run whose provider has spent its usage limit goes to the next lane in
+// its fallback list: once per lane, and only when it cannot have written
+// anything (a read-only run, or a git tree identical to before). A run that did
+// write is never started again behind the caller's back; its failure says so.
+// Both attempts are kept on the card. ponytail: the retry starts the worker
+// over (no resume, no notes carried), because a session cannot move providers.
+async function runLaned(adapter, options, config, slot) {
+  if (!options.lane?.rest?.length) return runInSlot(adapter, options, config, slot);
+  const { taskId, round } = slot ?? { taskId: options.taskId, round: options.round ?? 1 };
+  const before = options.allowWrites ? await treeState(options.cwd) : null;
+  const tried = [];
+  let opts = options;
+  let current = slot;
+  for (;;) {
+    try {
+      const r = await runInSlot(adapter, opts, config, current);
+      if (!tried.length) return { ...r, lane: opts.lane.name };
+      try { recordAttempt(taskId, round, { lane: opts.lane.name, model: r.model ?? opts.model ?? null, outcome: 'ok' }); } catch { /* the reply is what matters */ }
+      return { ...r, lane: opts.lane.name, failover: tried };
+    } catch (e) {
+      if (e.code !== 'QUOTA_SPENT') throw e;
+      tried.push({ lane: opts.lane.name, model: opts.model ?? null, resetsAt: e.detail?.resetsAt ?? null });
+      try { recordAttempt(taskId, round, { lane: opts.lane.name, model: opts.model ?? null, outcome: 'failed', code: 'QUOTA_SPENT', resetsAt: e.detail?.resetsAt ?? null }); } catch { /* as above */ }
+      const rest = opts.lane.rest ?? [];
+      const next = rest.find((l) => !cooldownOf(l.harness, l.model));
+      const stay = opts.resumeThreadId ? 'it resumes an existing session, which cannot move to another lane'
+        : !next ? 'no fallback lane is available (none is configured, or each is cooling)'
+        : opts.allowWrites && (before == null || await treeState(opts.cwd) !== before)
+          ? `the worker may have changed files in ${opts.cwd}, so Magi did not start it again on lane "${next.name}"; look at the tree, then send a new request`
+          : null;
+      if (stay) {
+        e.message += ` (Lane "${opts.lane.name}" is cooling. Not retried: ${stay}.)`;
+        throw e;
+      }
+      opts.progress?.(`lane "${opts.lane.name}" spent its usage limit; starting again on lane "${next.name}"`);
+      opts = { ...opts, model: next.model ?? undefined, resumeThreadId: undefined, lane: { name: next.name, model: next.model, concurrency: next.concurrency, rest: rest.slice(rest.indexOf(next) + 1) } };
+      current = slotFor(adapter, opts, config);
+    }
   }
-  backgroundRuns++;
-  return run().finally(() => { backgroundRuns--; });
+}
+
+// The rounds this server is running or has queued, so its exit can say so: a
+// worker dies with its server, and a round left open would wait eight hours
+// for the stale sweep before anything could requeue it.
+const activeRuns = new Map();
+
+function deliverHeadless(adapter, options) {
+  const config = slotConfig();
+  const slot = slotFor(adapter, options, config);
+  const key = options.taskId ? `${options.taskId}:${options.round ?? 1}` : null;
+  if (key) activeRuns.set(key, { taskId: options.taskId, round: options.round ?? 1, cwd: options.cwd, queued: slot?.admission.state === 'queued' });
+  const done = runLaned(adapter, options, config, slot);
+  if (key) { const forget = () => activeRuns.delete(key); done.then(forget, forget); }
+  done.admission = slot?.admission;
+  return done;
+}
+
+// A ledger write made while exiting cannot await a busy lock: a few short synchronous tries.
+function syncRetry(action, tries = 8) {
+  for (let i = 0; ; i++) {
+    try { return action(); }
+    catch (e) {
+      if (e.code !== 'LEDGER_BUSY' || i >= tries) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+}
+
+/**
+ * Run by the server's exit hook (SIGTERM, a closed stdin, Ctrl+C): every round
+ * this server still held is closed INTERRUPTED at once, a notice is filed, and
+ * the push hook (src/hooks.mjs) hears it. The working directory, its branch and
+ * its uncommitted files are not touched: a scheduler requeues the card and the
+ * next worker finds what the first left. A server that is killed outright
+ * (SIGKILL, power) runs none of this; the next admission or reaper pass on the
+ * host closes its rounds from their slot records (reapOrphans).
+ */
+export function interruptActiveRuns() {
+  for (const [key, run] of [...activeRuns]) {
+    activeRuns.delete(key);
+    try {
+      const rec = syncRetry(() => closeRound({ taskId: run.taskId, round: run.round, reason: 'interrupted', code: 'INTERRUPTED', detail: `this Magi server (pid ${process.pid}) exited while the worker was ${run.queued ? 'queued' : 'running'}; the worker was stopped with it. Anything it wrote is still in ${run.cwd ?? 'its working directory'}; the worktree and branch were not touched.` }));
+      if (rec.rounds.find((r) => r.round === run.round)?.closeCode === 'INTERRUPTED') {
+        syncRetry(() => putNotice({ from: 'magi', cwd: run.cwd, taskId: run.taskId, hook: false, body: `Round ${run.round} of ${run.taskId} was INTERRUPTED: its Magi server exited while the worker ${run.queued ? 'was queued' : 'ran'}. Requeue it; anything the worker wrote is still in ${run.cwd ?? 'its working directory'}.` }));
+      }
+      releaseSlot(key);
+    } catch { /* its slot record stays; the reaper closes the round from it */ }
+  }
 }
 
 // The shape transcriptTail reads, from a session as the adapter lists it.
@@ -618,6 +792,10 @@ export function makeServerEngine(adapter, { self: selfOverride, resolveOrigin: o
       },
 
       transcript: (session, { limit }) => transcriptTail(transcriptRow(adapter, session), { limit }),
+      // A headless worker's own session, by the id its card recorded.
+      workerTranscript: ({ id, cwd }, { limit }) => transcriptTail({ harness: peer, id, cwd, transcript: null, sessionFile: adapter.sessionFile?.(id) ?? null }, { limit }),
+      // What the receiver's history says now about a send that was not yet confirmed.
+      laterReceipt: laterDeliveryStatus,
       compactionAt: (session, cursor) => compactionAt(transcriptRow(adapter, session), cursor),
       transcriptPosition: (session) => transcriptPosition(transcriptRow(adapter, session)),
 
@@ -876,6 +1054,7 @@ function registerPeer(server, adapter) {
         const ctx = { progress, meta: extra?._meta, signal: extra?.signal };
         switch (a.kind) {
           case 'peers': return await engine.handlePeers(a, ctx);
+          case 'lanes': return await engine.handleLanes(a, ctx);
           case 'transcript': return await engine.handleTranscript(a, ctx);
           case 'outcome': return await engine.handleOutcome(a, ctx);
           case 'close': return await engine.handleClose(a, ctx);
@@ -999,6 +1178,12 @@ export async function serve(...adapters) {
   };
   setTimeout(keepRelays, 3000).unref();
   setInterval(keepRelays, 30000).unref();
+  // A server killed outright leaves rounds no exit hook closed; any live server
+  // on the host closes them (reapOrphans), so a scheduler hears INTERRUPTED in
+  // seconds, not after the eight-hour stale sweep.
+  const reap = () => { try { reapOrphans(); } catch { /* the next pass tries again */ } };
+  setTimeout(reap, 2000).unref();
+  setInterval(reap, 10000).unref();
   // After the handshake, never in front of it: the pass reads every task.
   setTimeout(() => { try { autoReconcile(); } catch { /* next request tries again */ } }, 5000).unref();
 
@@ -1007,6 +1192,7 @@ export async function serve(...adapters) {
   // default action would skip the 'exit' hook that kills its workers.
   const shutdown = () => process.exit(0);
   process.once('exit', killTrackedChildren);
+  process.once('exit', interruptActiveRuns);
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGBREAK']) process.once(signal, shutdown);
   process.stdin.once('end', shutdown);
   process.stdin.once('close', shutdown);

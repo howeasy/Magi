@@ -6,7 +6,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { BridgeError } from './exec.mjs';
 import { magiHome, readExchange } from './state.mjs';
 import { statement, transaction } from './store.mjs';
-import { embeddingsFor, cosine, vectorBlob, vectorFromBlob } from './embeddings.mjs';
+import { embeddingsFor, embeddingsOff, EMBEDDINGS_ENV, cosine, vectorBlob, vectorFromBlob } from './embeddings.mjs';
 import { redact } from './protocol.mjs';
 
 export const MAX_MEMORY_CHARS = 600;
@@ -127,7 +127,7 @@ export async function recall({ query, limit = 8, cwd, scope }) {
   const semantic = Boolean(queryVector && units.some((u) => u.vector && u.model === service.model));
   Object.defineProperties(rows, {
     embeddingStatus: { value: semantic ? 'semantic' : 'keyword-only' },
-    embeddingNotice: { value: semantic && !notice ? null : `MEMORY_KEYWORD_ONLY: ${notice || 'unit embeddings pending in background'}. Recall uses keyword scoring; retry after background embedding completes.` },
+    embeddingNotice: { value: semantic && !notice ? null : `MEMORY_KEYWORD_ONLY: ${notice || 'unit embeddings pending in background'}. Recall uses keyword scoring${embeddingsOff() ? '.' : '; retry after background embedding completes.'}` },
   });
   return rows;
 }
@@ -250,7 +250,9 @@ export async function summarizeCard(task) {
     // Keep this awaited retention operation alive through background initialization.
     if (!service.embed && !service.loading && !service.error) await new Promise((resolve) => setTimeout(resolve, 0));
     if (service.loading) await service.loading;
-    if (!service.embed) throw new BridgeError('EMBEDDING_UNAVAILABLE', 'Card bodies retained: local embedding model unavailable; repair MAGI_HOME/models or network access and restart Magi.');
+    if (!service.embed) throw new BridgeError('EMBEDDING_UNAVAILABLE', embeddingsOff()
+      ? `Card bodies retained: this server runs with ${EMBEDDINGS_ENV} off. Run "magi sweep" without it to summarize them.`
+      : 'Card bodies retained: local embedding model unavailable; repair MAGI_HOME/models or network access and restart Magi.');
     const vector = vectorBlob(await service.embed(`${summary.unit.content} ${summary.unit.tags.join(' ')}`));
     transaction(home, () => statement(home, 'UPDATE memory SET vector=?,model=? WHERE bank=? AND id=?').run(vector, service.model, bank, id));
   }

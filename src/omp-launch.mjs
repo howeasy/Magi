@@ -100,6 +100,14 @@ export function advisorNotes(message) {
 // readers share this and a reply reads the same either way.
 function ompMessages() {
   const r = { message: '', sessionId: null, errors: [] };
+  // omp retries a model call that failed (a reset connection, a 5xx) and goes
+  // on, so a failed message is the run's failure only while nothing answered
+  // after it: 36 finished replies were thrown away as failures before this
+  // was told apart (2026-12-26).
+  let failedTurn = null;
+  // Text the failed call had already streamed. omp keeps it and the next
+  // message goes on from its last character, so the two are one answer.
+  let half = '';
   const advice = []; // the advisor's notes; in the result only when there are some
   // Each message reports one model call's usage, so a run is their sum; the
   // last message alone undercounts any run that took more than one turn.
@@ -112,8 +120,14 @@ function ompMessages() {
     event(ev) {
       if (ev.type === 'session' && typeof ev.id === 'string') r.sessionId = ev.id;
       else if (ev.type === 'message_end' && ev.message?.role === 'assistant') {
-        const t = (Array.isArray(ev.message.content) ? ev.message.content : []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+        const failed = ev.message.stopReason === 'error' || ev.message.stopReason === 'aborted';
+        let t = (Array.isArray(ev.message.content) ? ev.message.content : []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+        // Not when the model began again from the top.
+        if (half && t.trim() && !t.trimStart().startsWith(half.trimStart().slice(0, 40))) t = half + t;
+        half = failed ? t || half : '';
         if (t.trim()) r.message = t;
+        const m = ev.message;
+        if (!failed && typeof m.model === 'string' && m.model) r.model = m.provider && !m.model.startsWith(`${m.provider}/`) ? `${m.provider}/${m.model}` : m.model;
         // omp reports per-message usage and cost when its provider does; both
         // are optional and read only if present.
         const u = ev.message.usage;
@@ -123,7 +137,9 @@ function ompMessages() {
           input += num(u.input ?? u.input_tokens) + num(u.cacheRead) + num(u.cacheWrite);
           output += num(u.output ?? u.output_tokens);
         }
-        if (ev.message.stopReason === 'error' || ev.message.stopReason === 'aborted') this.error(ev.message.errorMessage ?? `omp turn ${ev.message.stopReason}`);
+        failedTurn = failed ? ev.message.errorMessage ?? `omp turn ${ev.message.stopReason}` : null;
+      } else if (ev.type === 'message_end' && (ev.message?.role === 'user' || ev.message?.role === 'toolResult')) {
+        half = ''; // something came between: what follows is a new message
       } else if (ev.type === 'message_end' && ev.message?.role === 'custom' && ev.message.customType === 'advisor') {
         for (const note of advisorNotes(ev.message)) if (advice.length < MAX_ADVICE_NOTES) advice.push(note);
       } else if (ev.type === 'error') this.error(ev.error?.message ?? ev.message ?? 'unknown error');
@@ -133,7 +149,7 @@ function ompMessages() {
     },
     result() {
       // A provider with no price list reports a total of 0: unpriced, not free.
-      return { ...r, errors: [...r.errors], ...(advice.length ? { advice: [...advice] } : {}), ...(seen ? { usage: { costUsd: cost > 0 ? cost : null, inputTokens: input || null, outputTokens: output || null } } : {}) };
+      return { ...r, errors: [...new Set([...r.errors, ...(failedTurn ? [failedTurn] : [])])], ...(advice.length ? { advice: [...advice] } : {}), ...(seen ? { usage: { costUsd: cost > 0 ? cost : null, inputTokens: input || null, outputTokens: output || null } } : {}) };
     },
   };
 }
@@ -168,7 +184,12 @@ function contentText(content) {
   return Array.isArray(content) ? content.filter((c) => c?.type === 'text').map((c) => c.text).join('\n') : '';
 }
 
-export function ompRpcSession({ send, finish, receipt }) {
+// Whether the model that answered is the one asked for. A selector may carry a
+// thinking level (`:high`), leave the provider out, or be a fragment of the name.
+const bare = (s) => s.toLowerCase().replace(/:[a-z]+$/, '');
+const answeredBy = (asked, actual) => bare(actual).includes(bare(asked));
+
+export function ompRpcSession({ send, finish, receipt }, { model: askedModel } = {}) {
   const messages = ompMessages();
   const request = `magi-request-${randomUUID()}`;
   const stateId = `magi-state-${randomUUID()}`;
@@ -304,6 +325,7 @@ export function ompRpcSession({ send, finish, receipt }) {
 
   return {
     get finished() { return finished; },
+    get sessionId() { return sessionId; },
     start(text) {
       prompt = text;
       begin();
@@ -336,11 +358,21 @@ export function ompRpcSession({ send, finish, receipt }) {
     result() {
       const r = messages.result();
       r.sessionId = sessionId ?? r.sessionId;
-      if (workerModel) r.model = workerModel;
+      // The model of the last answer: omp may have fallen back since get_state.
+      r.model ??= workerModel ?? undefined;
+      if (r.model === undefined) delete r.model;
+      else if (askedModel && !answeredBy(askedModel, r.model)) r.modelNote = `asked for ${askedModel}, but omp answered on ${r.model} (its own fallback)`;
       if (answered !== null) Object.assign(r, { message: answered, completeBeforeWrapUp: true });
       return r;
     },
   };
+}
+
+// omp starts on another model when the configured default cannot be used, and
+// says so only on stderr (19.8.10).
+export function ompModelSubstitution(stderr) {
+  const m = /Default model (\S+) is unavailable[\s\S]{0,400}?\bUsing (\S+)/i.exec(stderr ?? '');
+  return m ? `omp's default model ${m[1]} was unavailable, so it started on ${m[2].replace(/[.,;]$/, '')}` : null;
 }
 
 // What an omp session is about: its title, or its first prompt, read from the
@@ -374,4 +406,15 @@ export function ompSessionPurpose(session) {
     if (title && prompt) break;
   }
   return title && prompt ? `${title}: ${prompt}` : title ?? prompt;
+}
+
+// `omp config get mcp.shared`: true means omp hosts MCP servers in its daemon, which hides the
+// calling session from Magi's server (OMP_ORIGIN_HINT in peer.mjs). null when omp cannot say.
+export async function ompMcpShared(query = async () => (await runCli('omp', ['config', 'get', 'mcp.shared'], { timeoutMs: 20000 })).stdout) {
+  try {
+    const v = String(await query()).trim().split(/\r?\n/)[0]?.trim();
+    return v === 'true' ? true : v === 'false' ? false : null;
+  } catch {
+    return null;
+  }
 }

@@ -1,5 +1,9 @@
 Magi
 
+Portions of the headless execution path and the Codex/Claude CLI output parsers
+are derived from claude-codex-bridge (MIT), copyright Dunqing.
+https://github.com/Dunqing/claude-codex-bridge
+
 The Claude Code mod's live clock (claude-mod/hooks/elapsed.tsx) is adapted from
 Flightdeck, its units' beating mark (claude-mod/hooks/pulse.tsx) and the bus
 under them (claude-mod/hooks/bus.tsx, after Flightdeck's hooks/rail.tsx)

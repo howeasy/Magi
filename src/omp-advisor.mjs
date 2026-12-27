@@ -85,7 +85,7 @@ export function chooseAdvisor({ worker, candidates }) {
   }
   const different = usable.filter((c) => !sameModel(c, worker));
   if (!different.length) {
-    return { ok: false, code: 'ADVISOR_SAME_MODEL', message: `Every advisor model available (${usable.map((c) => c.raw).join(', ')}) is the worker's own model (${worker.raw}); an advisor on the same model shares its blind spots, so none was started. Add a different model to ${ADVISOR_MODELS_ENV} or omp's modelRoles.advisor, run the worker on another with model, or drop advisor.` };
+    return { ok: false, code: 'ADVISOR_SAME_MODEL', message: `Every advisor model available (${usable.map((c) => c.raw).join(', ')}) is the worker's own model (${worker.raw}); an advisor on the same model shares its blind spots, so none was started. Add a different model to ${ADVISOR_MODELS_ENV} or omp's modelRoles.advisor, run the worker on another with model (find one with "omp models find <word>" and pass its provider/id), or drop advisor.` };
   }
   const pick = different.find((c) => worker.vendor !== 'unknown' && c.vendor !== 'unknown' && c.vendor !== worker.vendor) ?? different[0];
   return { ok: true, model: pick.raw, vendor: pick.vendor, differentVendor: worker.vendor !== 'unknown' && pick.vendor !== 'unknown' && pick.vendor !== worker.vendor, worker: worker.raw, workerVendor: worker.vendor };
@@ -188,13 +188,19 @@ export function setAdvisorSyncBacklog(value) {
 // `continueSeverity` to `blocker`: from omp 18.14.0 the default is `concern`,
 // and a note of that severity after the final answer wakes the worker for
 // another turn, which Magi's single-request run never asked for.
-export async function writeAdvisorOverlay(model = null, { cwd = process.cwd(), query } = {}) {
+//
+// Without a grant to run commands it also denies the tools that run them. The
+// `write` approval mode already refuses them with nobody to ask, but a user's
+// own `tools.approval.bash: allow` outranks the mode; the overlay outranks that
+// (checked on omp 19.8.10).
+export async function writeAdvisorOverlay(model = null, { cwd = process.cwd(), query, allowCommands = false } = {}) {
   if (model != null && !SAFE_SELECTOR.test(model)) throw new BridgeError('BAD_REQUEST', 'The advisor model holds characters a model name does not. Name it as omp lists it (omp models ls).');
   const syncBacklog = advisorSyncBacklog();
   const disabled = await ompDisabledExtensions(cwd, query);
   const config = {
     advisor: { enabled: model != null, continueSeverity: 'blocker', ...(syncBacklog === null ? {} : { syncBacklog }) },
     disabledExtensions: [...new Set([...disabled, 'mcp:magi', 'mcp:magi-codex', 'mcp:magi-omp'])],
+    ...(allowCommands ? {} : { tools: { approval: { bash: 'deny', eval: 'deny' } } }),
     ...(model == null ? {} : { modelRoles: { advisor: model } }),
   };
   const path = join(tmpdir(), `magi-advisor-${randomUUID().slice(0, 8)}.yml`);
@@ -206,16 +212,26 @@ export async function writeAdvisorOverlay(model = null, { cwd = process.cwd(), q
 
 // What the orchestrator reads about the advisor's model, whenever it ran. The
 // worker's actual model comes from omp's own get_state, so a config that
-// drifted from what was compared still shows.
-export function advisorLine(plan, workerActual) {
+// drifted from what was compared still shows. `turns` is what the advisor did
+// (ompAdvisorTurns; null: no record). "Ran" is said only of an advisor that
+// reviewed something: one out of credit fails every turn and omp tells nobody.
+export function advisorLine(plan, workerActual, turns) {
   if (!plan) return '';
+  if (!turns?.reviews) {
+    const why = turns?.failed
+      ? `did not review this run: every call to ${plan.model} failed (${redact(turns.error).text.replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 200)}). Fix that account, or name another model in ${ADVISOR_MODELS_ENV}`
+      : turns ? `was on (${plan.model}) but finished no review of this run`
+        : `was asked to watch on ${plan.model}; whether it did is not known here (its record is on the worker's machine, or omp left none)`;
+    return `\n[magi] omp's advisor ${why}.`;
+  }
+  const missed = turns.failed ? ` ${turns.failed} of its ${turns.reviews + turns.failed} calls failed, so it missed part of the run.` : '';
   const actual = workerActual ? parseSelector(workerActual) : null;
   if (actual && sameModel(actual, parseSelector(plan.model))) {
-    return `\n[magi] omp's advisor ran on ${plan.model}, which is the model the worker actually ran on (${workerActual}); its notes are less independent. Pass model to pin the worker to another.`;
+    return `\n[magi] omp's advisor ran on ${plan.model}, which is the model the worker actually ran on (${workerActual}); its notes are less independent. Pass model to pin the worker to another.${missed}`;
   }
   const vendorsKnown = plan.vendor !== 'unknown' && plan.workerVendor !== 'unknown';
   const how = !vendorsKnown ? `a different model from the worker's ${plan.worker}`
     : plan.differentVendor ? `a different vendor from the worker's ${plan.worker}`
       : `the same vendor as the worker's ${plan.worker}, but a different model`;
-  return `\n[magi] omp's advisor ran on ${plan.model} (${how}).`;
+  return `\n[magi] omp's advisor ran on ${plan.model} (${how}).${missed}`;
 }

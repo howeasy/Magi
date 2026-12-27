@@ -164,7 +164,8 @@ test('the spawned peer has the reverse bridge disabled and is marked as a peer',
   const calls = readCalls(logFile);
   assert.match(argvOf(calls), /mcp_servers\.magi\.enabled=false/);
   assert.match(argvOf(calls), /mcp_servers\.magi-omp\.enabled=false/);
-  assert.doesNotMatch(argvOf(calls), /mcp_servers\.other/);
+  assert.match(argvOf(calls), /mcp_servers\.other\.enabled=false/, 'the user\'s connectors run outside the sandbox, so a worker gets none');
+  assert.match(argvOf(calls), /features\.apps=false/);
   assert.equal(calls[0].env.PEER_DEPTH, '1');
   assert.match(calls[0].stdin, /Do not open a new request back to the orchestrator/);
 });
@@ -374,9 +375,9 @@ test('the diff hash changes when the code changes', async () => {
   const { repoSnapshot } = await import('../src/protocol.mjs');
   const ws = makeWorkspace();
   initGitRepo(ws);
-  const before = repoSnapshot(ws, 'HEAD~1..HEAD').diffSha256;
+  const before = (await repoSnapshot(ws, 'HEAD~1..HEAD')).diffSha256;
   writeFileSync(join(ws, 'a.txt'), 'three\n');
-  const worktree = repoSnapshot(ws, 'worktree').diffSha256;
+  const worktree = (await repoSnapshot(ws, 'worktree')).diffSha256;
   assert.ok(before && worktree);
   assert.notEqual(before, worktree, 'a changed working tree must not hash to the reviewed diff');
 });

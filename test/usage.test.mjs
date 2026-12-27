@@ -91,10 +91,10 @@ test('the statusline hook records the JSON per session, chains the user\'s own s
   process.env.MAGI_HOME = home;
   const usage = await import('../src/usage.mjs?' + Math.random());
   const line = await usage.runStatusline(JSON.stringify(STATUSLINE), { chain: null });
-  assert.equal(line, 'Opus 5 · ctx 42% · 5h 37% · 7d 61% · warm');
+  assert.equal(line, 'Opus 5 · ctx 42% · 7d 61% · warm', 'the 5-hour window is not shown');
   const rec = getRecord(home, 'usage-claude', STATUSLINE.session_id);
   assert.equal(rec.rateLimits.seven_day.used_percentage, 61);
-  assert.deepEqual(usage.claudeUsage().windows.map((w) => [w.label, w.usedPercent, w.resetsAt]), [['5h', 37, 1789440000000], ['7d', 61, 1789900000000]]);
+  assert.deepEqual(usage.claudeUsage().windows.map((w) => [w.label, w.usedPercent, w.resetsAt]), [['7d', 61, 1789900000000]], 'the 5-hour window is not reported');
   const st = usage.claudeSessionStatus(STATUSLINE.session_id);
   assert.deepEqual([st.contextPercent, st.contextTokens, st.contextSize, st.costUsd, st.cacheWarm, st.model], [42, 84000, 200000, 1.5, true, 'claude-opus-5']);
   assert.equal(usage.claudeSessionStatus('nope'), null);
@@ -116,6 +116,14 @@ test('Codex rate limits normalise to windows with a label, a percentage and a re
   assert.deepEqual(u.windows, [{ label: '7d', usedPercent: 99, windowMinutes: 10080, resetsAt: 1789817669000 }]);
   assert.deepEqual(u.byModel, [{ id: 'codex_bengalfox', name: 'GPT-5.3-Codex-Spark', usedPercent: 0, resetsAt: null }]);
   assert.equal(normaliseCodexRateLimits(null), null);
+});
+
+test('a Codex 5-hour primary window is not reported; the weekly one still is', async () => {
+  const { normaliseCodexRateLimits } = await import('../src/usage.mjs');
+  const u = normaliseCodexRateLimits({
+    rateLimits: { limitId: 'codex', primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1789817669 }, secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1790400000 }, planType: 'pro' },
+  });
+  assert.deepEqual(u.windows.map((w) => [w.label, w.usedPercent]), [['secondary', 40]]);
 });
 
 test('install --usage chains the existing statusLine and uninstall restores it', async () => {

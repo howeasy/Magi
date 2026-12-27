@@ -103,7 +103,7 @@ test('advisor: true launches omp with --advisor on a model other than the worker
   assert.match(textOf(res), /omp's advisor sent the worker 1 note during this run/);
   assert.match(textOf(res), /- concern: The read skipped lines 40-170\./);
   assert.deepEqual(res.structuredContent.advice, [{ severity: 'concern', note: 'The read skipped lines 40-170.' }]);
-  assert.deepEqual(res.structuredContent.advisor, { model: DEEPSEEK, differentVendor: true, worker: GPT });
+  assert.deepEqual(res.structuredContent.advisor, { model: DEEPSEEK, differentVendor: true, worker: GPT, reviews: 1, failed: 0 });
   const rows = statement(home, 'SELECT value FROM exchanges WHERE task_id=? ORDER BY sequence').all(res.structuredContent.taskId).map((r) => JSON.parse(r.value));
   assert.deepEqual(rows.map((r) => r.kind), ['request', 'reply', 'advice']);
   assert.equal(rows[2].text, 'concern: The read skipped lines 40-170.');
@@ -145,6 +145,17 @@ test('an advisor with nothing to say still names the model that watched', async 
   assert.doesNotMatch(textOf(res), /advisor sent/);
   assert.equal('advice' in res.structuredContent, false);
   assert.equal(res.structuredContent.advisor.model, DEEPSEEK);
+});
+
+test('an advisor whose every call failed is not said to have run, and the reason leaves out the account link', async () => {
+  const fail = await askOmp({ args: { advisor: true }, env: { FAKE_OMP_ADVISOR: 'fail' } });
+  assert.equal(fail.res.isError, undefined, textOf(fail.res));
+  assert.match(textOf(fail.res), /omp's advisor did not review this run: every call to .* failed \(API error \(402\)/);
+  assert.doesNotMatch(textOf(fail.res), /advisor ran|org_SECRET/);
+  assert.equal(fail.res.structuredContent.advisor.reviews, 0, 'an older review in the same session does not count');
+  assert.equal(fail.res.structuredContent.advisor.failed, 2);
+  assert.match(textOf((await askOmp({ args: { advisor: true }, env: { FAKE_OMP_ADVISOR: 'some' } })).res), /advisor ran on .* 1 of its 2 calls failed/);
+  assert.match(textOf((await askOmp({ args: { advisor: true }, env: { FAKE_OMP_ADVISOR: 'none' } })).res), /finished no review of this run/);
 });
 
 test('an explicit ask that cannot get a different model is refused before any worker starts, with a code and a next step', async () => {

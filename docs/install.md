@@ -255,6 +255,14 @@ the receiver replies through `omp_peer` too. The bridge requires verified
 session identities to distinguish the roles and refuses a session targeting
 itself. Installation alone does not verify a live round trip.
 
+**omp 19 and later: turn off `mcp.shared`.** omp 19 hosts every MCP server in
+its per-user daemon, so Magi's server is the daemon's child, not the session's,
+and the pid registry cannot say which session is calling: an omp session that
+consults a peer is refused `AMBIGUOUS_ORIGIN`. Run
+`omp config set mcp.shared false` and restart each omp session
+(`omp --resume <id>` keeps it); the server is then the session's own child.
+Claude and Codex callers are unaffected. `magi doctor` warns while it is on.
+
 For this OMP-to-OMP update, run `node bin/magi.mjs install --omp` from the
 updated checkout before restarting every participating harness: the new MCP
 registration, copied skills and inbox extension are not picked up by an
@@ -563,6 +571,87 @@ its frame-clock pattern (MIT; see `NOTICE`). The panels' icons were checked
 glyph by glyph against `0xProtoNerdFontMono-Regular.ttf` (Nerd Fonts v3) by
 reading its cmap; a font without them takes `icons` off.
 
+## Containing headless workers: the bubblewrap wrapper
+
+`MAGI_WORKER_WRAPPER` is the operator's sandbox for headless workers, and
+`allowCommands` needs one (`docs/security.md`). `deploy/magi-bwrap-wrapper.mjs`
+is a ready one for a Linux host with `bwrap`, replacing a pass-through wrapper:
+the filesystem read-only, writable only where a worker must write, the operator's
+credentials masked, the network open.
+
+On each host that runs workers:
+
+1. Check bwrap can make a user namespace there: `bwrap --ro-bind / / true && echo ok`.
+2. Set the variable where the harness's MCP servers get their environment (the
+   `env` of the `magi` entry in `~/.claude.json`, or the supervising script): one
+   JSON array, the policy as flags. For example
+   `["/usr/bin/node","/srv/magi/deploy/magi-bwrap-wrapper.mjs","--rw","/run/user/1000/build-slots"]`.
+   Each `--rw` names a directory outside the working tree that builds must write,
+   such as a lock folder. `CARGO_TARGET_DIR` is read from the worker's environment
+   and made writable by itself.
+3. Restart the harness. A server whose value is unusable (not a JSON array, or a
+   first item that is not an executable) refuses to start with `BAD_CONFIG`;
+   `node deploy/magi-bwrap-wrapper.mjs --dry-run -- true` (with
+   `MAGI_WORKER_CWD` set) shows what a worker would run under.
+
+### Verifying the bubblewrap wrapper
+
+Without a model call (the wrapper's own policy, on the host):
+
+```
+node deploy/magi-bwrap-wrapper.mjs --dry-run -- true          # the exact bwrap command (MAGI_WORKER_CWD must be set)
+J=$(mktemp -d ~/.cache/wrapper-check.XXXXXX)
+MAGI_WORKER_CWD=$J CARGO_TARGET_DIR=$J/target MAGI_HOME=$J/.magi \
+  node deploy/magi-bwrap-wrapper.mjs -- \
+  bash -c 'touch $HOME/x; ls -A $HOME/.ssh | wc -l; cd $0 && cargo init -q --name probe && cargo build' $J
+```
+
+`touch` must fail with `Read-only file system`, the listing must print `0`, and
+the build must finish. With a model, as Magi runs it, replace the last line with
+`claude -p '...' --permission-mode bypassPermissions` or
+`omp -p '...' --approval-mode yolo` and ask it to build and then touch `$HOME/x`.
+The omp run did this on 2026-11-24 (omp 18.22.1); the Claude run reached the API
+but had spent its weekly limit, so it is the one still to confirm
+(`docs/security.md`).
+
+## Deploying to other hosts
+
+A machine in `remotes.json` needs its own copy of Magi, as a git checkout or as
+plain files. To put one commit on all of them:
+
+1. **Idle first.** `magi fleet status` shows 0 running and 0 queued everywhere;
+   a server started before the deploy keeps the old code until its harness restarts.
+2. **A git checkout** fetches and fast-forwards as usual. One that cannot reach
+   your git server takes a bundle: `git bundle create m.bundle <deployed-sha>..main`,
+   `scp` it, then on the host `git fetch m.bundle main && git merge --ff-only FETCH_HEAD`.
+3. **Plain files.** Stage them with LF endings and copy them over:
+   `S=$(mktemp -d); git -c core.autocrlf=false archive HEAD bin src omp skills deploy | tar -x -C $S`,
+   then `rsync -rlt --no-perms --no-owner --no-group $S/ <host>:<magi folder>/`.
+   Without `-c core.autocrlf=false` a CRLF working copy ships CRLF, and
+   `deploy-check` reports every file as different. No `--delete`: the destination
+   also holds `node_modules`.
+4. **Installed copies.** Run `magi install` on the host with every harness there
+   closed: it also rewrites the MCP registrations.
+5. **Prove it.** `magi deploy-check` from the controller lists each host as
+   `in sync` or names the files that differ. Then the live check below.
+6. **Restart the harness sessions** that should use the new code.
+
+### Checking a deploy live
+
+`node deploy/live-check.mjs all` on one idle host runs
+real Magi servers and real omp workers in an isolated `MAGI_HOME` and a throwaway
+worktree, and removes both:
+
+| | Proves |
+|---|---|
+| `A` | two servers on one host hit the worker cap: two run, the next queues, the one after is refused `BACKGROUND_LIMIT`, all replies arrive, no slot is left |
+| `B` | a spent usage limit (forced by a shim that prints the real OpenCode Go text) fails over to the fallback lane, writes a cooldown, and the next request goes straight to the fallback |
+| `C` | `kill -9` and `SIGTERM` mid-run, under the bubblewrap wrapper: the round closes `INTERRUPTED` (by the reaper within 30 s for `kill -9`, at once for `SIGTERM`), the hook fires, no process is left in the worktree |
+
+It prints one `CHECK PASS|FAIL` line per check with the numbers behind it and
+exits 1 if any failed. A, B and C cost a few thousand omp tokens each; `all`
+took 76 s. It is a deploy check, not part of `npm test`.
+
 ## Environment
 
 | Variable | Purpose | Default |
@@ -571,11 +660,26 @@ reading its cmap; a font without them takes `icons` off.
 | `MAGI_AS` | the name a server orchestrates under (`serve --as` sets it) | `claude` or `codex` |
 | `MAGI_HOME` | ledger and mailbox location | `~/.magi` |
 | `MAGI_TIMEOUT_MS` | default for a request sent without `timeoutMs` (a headless run or a live wait), read by the server per request; `timeoutMs` on a request overrides it, capped at 60 minutes; a value that is not a positive number is refused with `BAD_REQUEST` naming it | 2400000 |
+| `MAGI_EMBEDDINGS` | `off` (or `0`, `false`, `no`) keeps the memory model unloaded in this server: keyword recall, less memory; restart to change (`docs/usage.md`) | on |
 | `MAGI_CONFIRM_MS` | request/note receipt-confirmation budget; reply/question routes do not wait | 3000 |
-| `MAGI_MAX_BACKGROUND` | concurrent background headless runs per server; restart to change | 4 |
+| `MAGI_MAX_BACKGROUND` | concurrent background headless runs on this host, across every Magi server; restart to change | 4 |
+| `MAGI_MAX_WORKERS` | concurrent headless runs allowed to write (`allowWrites`), background or blocking, on this host; the fleet's worker seats | 2 |
+| `MAGI_MAX_REMOTE` | concurrent headless runs on each other machine (`host`); they take no slot here | 4 |
+| `MAGI_REMOTE_TRANSFER_MS` | the longest one git push or fetch to another machine may take | 900000 |
+| `MAGI_SNAPSHOT_MS` | the longest the repository snapshot before a request may take; past it the request goes out without a tree id and says so | 30000 |
+| `MAGI_CODEX_KEEP_MCP` | MCP servers of `config.toml` a headless Codex worker keeps, by name, comma-separated, plus `apps` and `plugins`; they run outside Codex's sandbox (`docs/security.md`, "Codex") | none |
+| `MAGI_QUEUE_DEPTH` | runs that may wait for a free slot on this host; `0` refuses at once with `BACKGROUND_LIMIT` as before | 8 |
+| `MAGI_QUEUE_WAIT_MS` | the longest a queued run waits before it is dropped with `QUEUE_TIMEOUT` (nothing ran) | 1800000 |
+| `MAGI_QUEUE_POLL_MS` | how often a queued run looks for a free slot | 1000 |
 | `MAGI_CAPACITY_RETRIES` | how many times a headless run is started again when the model provider is at capacity (not a spent usage limit); `0` turns it off; at most 5 | 2 |
 | `MAGI_CAPACITY_RETRY_MS` | the wait before the first such retry; each later one waits three times longer | 30000 |
 | `MAGI_WRAP_UP_MS` | how long before its time limit a headless worker is told to wrap up and answer with what it has; `0` turns it off | 5 minutes, 15% of a shorter limit, none under 10 minutes |
+| `MAGI_QUOTA_COOLDOWN_MS` | how long a provider stays in cooldown after a spent usage limit whose text names no reset time; one that does is cooled until then (`docs/usage.md`, "Lanes") | 3600000 |
+| `MAGI_NOTIFY_HOOK` | a JSON array argv Magi runs once per event (a notice, a failed, timed-out, interrupted or stale round, a `STATUS: BLOCKED` reply) with one JSON object on stdin; fire and forget, 5 s limit; an unusable value is said once on stderr and pushes nothing (`docs/usage.md`, "Running unattended") | unset |
+| `MAGI_RECONCILE_GATE` | `off` stops this server's `RECONCILE_FIRST` hold and its "not reconciled" reminder, for an unattended controller that records no outcomes; interactive sessions keep the hold (`docs/usage.md`, "Running unattended") | on |
+| `MAGI_RELAY_HEARTBEAT_MS` | how often a relay to another machine pings; the far end exits after four silent beats | 30000 |
+| `MAGI_FLEET_TIMEOUT_MS` | how long `magi fleet status` waits for each host before marking it unreachable (`--timeout-ms` overrides) | 15000 |
+| `MAGI_POINTER_CHARS` | the summary length of a pointer-mode reply, 200 to 20000; anything else is ignored (`docs/usage.md`, "Keeping replies, and their cost, out of the controller's context") | 2000 |
 | `MAGI_OMP_ADVISOR` | `1`, `true`, `on` or `yes` runs omp's own advisor on every headless omp worker; a request's `advisor` overrides it; restart the harness to change it (`docs/usage.md`) | unset |
 | `MAGI_OMP_ADVISOR_MODELS` | the models omp's advisor may run on, comma-separated in preference order (omp's own names, as `omp models ls` lists them); the first that is not the worker's own model is used, a different vendor first, and your omp `modelRoles.advisor` follows the list; restart the harness to change it (`docs/usage.md`) | unset |
 | `MAGI_WORKER_WRAPPER` | a JSON array argv every headless worker starts under, `<argv...> -- <worker argv...>`: the operator's sandbox, which `allowCommands` requires; checked at server start (`BAD_CONFIG` if unusable); Magi enforces nothing itself (`docs/security.md`) | unset |

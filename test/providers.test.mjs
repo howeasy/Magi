@@ -173,6 +173,8 @@ test('peers hides disabled sessions and retains down providers with their reason
   assert.doesNotMatch(result.stdout, /claude sessions|codex sessions/);
 }));
 
+// The temp folder's own path may hold a harness's name.
+const unpathed = (text) => text.replace(/\S*[\\/]\S*/g, '');
 test('doctor skips disabled integrations and reports enabled missing providers as down', () => fixture(async ({ ws }) => {
   for (const name of ['claude', 'codex', 'omp']) {
     process.env[`${name.toUpperCase()}_BIN`] = join(ws, `missing-${name}`);
@@ -180,12 +182,12 @@ test('doctor skips disabled integrations and reports enabled missing providers a
   }
   const { doctorReport } = await import('../src/install.mjs');
   let rows = await doctorReport();
-  assert.deepEqual(rows.filter((r) => /claude|codex|omp/i.test(r.text)), []);
+  assert.deepEqual(rows.filter((r) => /claude|codex|omp/i.test(unpathed(r.text))), []);
   assert.ok(rows.some((r) => /shared memory/.test(r.text)));
   setProvider('omp', true);
   rows = await doctorReport();
   assert.ok(rows.some((r) => r.level === 'fail' && /omp: down.*CLI_NOT_FOUND/.test(r.text)));
-  assert.deepEqual(rows.filter((r) => /claude|codex/i.test(r.text)), []);
+  assert.deepEqual(rows.filter((r) => /claude|codex/i.test(unpathed(r.text))), []);
 }));
 
 test('busy health storage preserves both a successful reply and the original authentication error', () => fixture(async ({ ws }) => {

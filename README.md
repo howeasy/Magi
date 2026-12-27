@@ -84,6 +84,8 @@ Headless requests return after launch in every mode. Pass `wait: true` to block 
 | `diffRef` | Pins the review to a git diff: `HEAD~1..HEAD`, `--staged` or `worktree`. |
 | `evidenceRequirements` | Tells the peer what proof you want, for example "cite file:line for every finding". |
 | `allowWrites` | Lets a `DELEGATE` edit files. Without it, the worker changes nothing and says so. |
+| `allowCommands` | Lets a writing headless worker run shell commands, for builds and tests. It needs a launch wrapper you set up as its sandbox ([security.md](docs/security.md)). |
+| `lane` | Uses a named route from `lanes.json`: a model, its limits and a fallback for when its usage limit is spent. |
 | `persist` | Names a long-lived peer that resumes its own context on every request, so it remembers the project. |
 | `advisor` | On a headless omp worker, runs omp's advisor beside it. A second model reads each turn and steers only on a concrete problem. It costs a model call per turn, so it suits long runs ([usage.md](docs/usage.md#having-omps-advisor-watch-a-delegated-worker)). |
 | `delivery` | `auto` routes around a peer blocked on a permission prompt. `live` sends anyway, with a warning. |
@@ -119,7 +121,22 @@ No mod? The terminal covers the same ground:
 | `magi exchange <task>` | the words of one task: request, reply, outcome |
 | `magi mail` | retained replies |
 | `magi spawn <harness> --name <n>` | starts a named live session that peers can address |
+| `magi queue` | workers running and waiting on this machine |
+| `magi lanes` | named routes, what runs on each, and which models are resting |
+| `magi fleet status` | the same across every machine in `remotes.json` |
 | `magi doctor` | checks CLIs, auth, registrations and skills |
+
+## Running several workers
+
+Once you delegate often, workers compete for the same machine and the same subscriptions. Magi handles that without a daemon:
+
+- **Slots and a queue.** Every Magi server on a machine shares its limits: four background runs and two writing runs by default. A run over the limit waits its turn and starts by itself. `magi queue` shows the line, `queue first` moves a card up, and `queue move` sends it to another machine.
+- **Lanes.** When a model's usage limit is spent, Magi reads the reset time from the error, rests that model until then, and retries on the lane's fallback if the first worker changed nothing.
+- **Project defaults.** `projects.json` gives a folder its standing rules and default models, so nobody pastes them into every request.
+- **Other machines.** A headless worker on a remote host gets a copy of your tree, uncommitted work included. Its edits come back as a branch, and nothing is applied to your files.
+- **Containment.** [`deploy/magi-bwrap-wrapper.mjs`](deploy/magi-bwrap-wrapper.mjs) is a ready bubblewrap sandbox for Linux: read-only outside the working tree, credentials masked.
+
+[usage.md](docs/usage.md#lanes-named-routes-for-headless-workers) covers lanes, project defaults, unattended runs and the fleet view.
 
 ## Memory that all three share
 
@@ -161,6 +178,8 @@ The steps, with what each one checks, are in [install.md](docs/install.md), incl
 | [agent-doc-evals.md](docs/agent-doc-evals.md) | how the skills and prompts are tested against a fresh agent |
 | [brand.md](docs/brand.md) | the MAGI visual identity, as a design record |
 | [docs/evidence/](docs/evidence) | captured evidence for the private formats Magi depends on, true for the versions each file names |
+| [docs/adr/](docs/adr) | why slots, lanes and cooldowns work the way they do |
+| [CHANGELOG.md](CHANGELOG.md) | what changed |
 | [uninstall.md](docs/uninstall.md) | removal |
 
 ## Development
@@ -174,6 +193,6 @@ Conventions, what is live and when, and where each kind of change belongs are in
 
 ## Licence and credits
 
-Magi is [MIT licensed](LICENSE). The Claude Code mod's clock, pulse and layout follow [Flightdeck](https://github.com/scasella/claude-flightdeck) (MIT); see [NOTICE](NOTICE). [Prior art](docs/architecture.md#prior-art) lists the other projects whose ideas Magi took. The MAGI look is a nod to the display in *Neon Genesis Evangelion*.
+Magi is [MIT licensed](LICENSE). Its headless process handling and CLI output parsers began in [claude-codex-bridge](https://github.com/Dunqing/claude-codex-bridge) (MIT). The Claude Code mod's clock, pulse and layout follow [Flightdeck](https://github.com/scasella/claude-flightdeck) (MIT); see [NOTICE](NOTICE). [Prior art](docs/architecture.md#prior-art) lists the other projects whose ideas Magi took. The MAGI look is a nod to the display in *Neon Genesis Evangelion*.
 
 <sub>Claude, Codex and Oh My Pi are products of their respective owners. Evangelion and MAGI are trademarks of their owners. This is an unaffiliated tool.</sub>

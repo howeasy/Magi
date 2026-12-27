@@ -1,0 +1,15 @@
+#!/bin/sh
+# The checks that take a second; CI (.github/workflows/test.yml) runs the suite.
+# Turn on in a checkout: git config core.hooksPath .githooks
+git diff --cached --check || exit 1
+status=0
+for f in $(git diff --cached --name-only --diff-filter=ACMR -- '*.mjs' '*.cjs' '*.js'); do
+  case "$f" in claude-mod/*) continue ;; esac
+  # Outside the package node cannot tell that a .js file is a module, and then passes a broken one.
+  ext=${f##*.}; [ "$ext" = js ] && ext=mjs
+  tmp="${TMPDIR:-/tmp}/magi-precommit-$$.$ext"
+  git show ":$f" > "$tmp" || exit 1
+  node --check "$tmp" || { echo "pre-commit: $f does not parse" >&2; status=1; }
+  rm -f "$tmp"
+done
+exit $status

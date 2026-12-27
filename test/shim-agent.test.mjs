@@ -218,6 +218,14 @@ test('an omp sender carries its real permission class into the Claude envelope: 
   assert.equal(asked, 1, 'the configured mode is cached');
 });
 
+test('ompMcpShared reads omp\'s own answer: true is the daemon-hosted case that breaks omp-to-omp origin, anything unreadable is unknown', async () => {
+  const { ompMcpShared } = await import('../src/omp-launch.mjs');
+  assert.equal(await ompMcpShared(async () => 'true\n'), true);
+  assert.equal(await ompMcpShared(async () => 'false\n'), false);
+  assert.equal(await ompMcpShared(async () => 'unknown key\n'), null);
+  assert.equal(await ompMcpShared(async () => { throw new Error('no omp'); }), null);
+});
+
 // Seen live (omp 18.1.19, 2026-09-17): a review that used the task tool left
 // the registry pointing at the subagent's session; the orchestrator's next
 // request to the parent's id got NO_LIVE_PEER.

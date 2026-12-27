@@ -2,8 +2,10 @@
 // Live delivery goes through the inbox the omp extension polls; the
 // fallback is a fresh `omp --mode rpc`, which takes notes while it works.
 import { listAgentSessions, deliverToAgentInbox, ownClaudeInbox, ownAgentSession } from './transport.mjs';
-import { headlessOmpArgs, ompRpcSession, ompSessionPurpose } from './omp-launch.mjs';
+import { headlessOmpArgs, ompRpcSession, ompSessionPurpose, ompModelSubstitution } from './omp-launch.mjs';
+import { ompSessionFile } from './omp-sessions.mjs';
 import { advisorDefaultOn, planAdvisor, writeAdvisorOverlay, advisorLine } from './omp-advisor.mjs';
+import { ompAdvisorTurns } from './omp-sessions.mjs';
 import { tailLines, headLines, modelFrom } from './session-tail.mjs';
 import { randomUUID } from 'node:crypto';
 import { confirmOmp, deliveryCursor } from './delivery-confirm.mjs';
@@ -35,8 +37,9 @@ export const adapter = {
       return { ...s, model: modelFrom(tail) ?? modelFrom(head) };
     }),
   purpose: ompSessionPurpose,
+  sessionFile: ompSessionFile,
   headless: {
-    bin: 'omp', args: headlessOmpArgs, channel: ompRpcSession,
+    bin: 'omp', args: headlessOmpArgs, channel: ompRpcSession, modelNote: ompModelSubstitution,
     // Windows SQLite can fail truncating its WAL during startup. Retry only
     // before any RPC input or note; never replay a possibly executed request.
     retryStartup: ({ beforeInput, exitCode, stderr, parsed }) =>
@@ -44,7 +47,7 @@ export const adapter = {
   },
   // omp's own reviewer on a headless run. `plan` picks its model (never the
   // worker's own), `overlay` tells omp which, `describe` says so to the caller.
-  advisor: { defaultOn: advisorDefaultOn, plan: planAdvisor, overlay: writeAdvisorOverlay, describe: advisorLine },
+  advisor: { defaultOn: advisorDefaultOn, plan: planAdvisor, overlay: writeAdvisorOverlay, watched: ompAdvisorTurns, describe: advisorLine },
 
   // The extension turns the frame into a user turn: a new turn when idle, an
   // aside at the next step boundary when busy, a steer when asked.

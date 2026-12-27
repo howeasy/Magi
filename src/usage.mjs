@@ -48,7 +48,8 @@ export function normaliseCodexRateLimits(r) {
   if (!r?.rateLimits) return null;
   const window = (w, label) => (w ? { label, usedPercent: w.usedPercent ?? w.used_percent ?? null, windowMinutes: w.windowDurationMins ?? w.window_minutes ?? null, resetsAt: (w.resetsAt ?? w.resets_at ?? null) && (w.resetsAt ?? w.resets_at) * 1000 } : null);
   const top = r.rateLimits;
-  const windows = [window(top.primary, top.primary?.windowDurationMins === 300 ? '5h' : top.primary?.windowDurationMins === 10080 ? '7d' : `${top.primary?.windowDurationMins ?? '?'}m`), window(top.secondary, 'secondary')].filter(Boolean);
+  // The 5-hour window is not reported (2026-11-25): only the weekly limit stops a fleet for long.
+  const windows = [window(top.primary?.windowDurationMins === 300 ? null : top.primary, top.primary?.windowDurationMins === 10080 ? '7d' : `${top.primary?.windowDurationMins ?? '?'}m`), window(top.secondary, 'secondary')].filter(Boolean);
   const byModel = Object.entries(r.rateLimitsByLimitId ?? {})
     .filter(([id]) => id !== top.limitId)
     .map(([id, v]) => ({ id, name: v.limitName ?? id, usedPercent: v.primary?.usedPercent ?? null, resetsAt: v.primary?.resetsAt ? v.primary.resetsAt * 1000 : null }));
@@ -99,7 +100,7 @@ export function claudeUsage() {
   if (!fresh) return null;
   const rl = fresh.rateLimits;
   const window = (w, label) => (w ? { label, usedPercent: w.used_percentage ?? null, resetsAt: w.resets_at ? w.resets_at * 1000 : null } : null);
-  return { windows: [window(rl.five_hour, '5h'), window(rl.seven_day, '7d'), window(rl.spend_limit, 'spend')].filter(Boolean), at: fresh.at, from: fresh.sessionId };
+  return { windows: [window(rl.seven_day, '7d'), window(rl.spend_limit, 'spend')].filter(Boolean), at: fresh.at, from: fresh.sessionId };
 }
 
 // One session's own context, cost and cache warmth, if its statusline has
@@ -122,6 +123,38 @@ export function claudeSessionStatus(sessionId) {
 
 export async function usageSummary() {
   return { claude: claudeUsage(), codex: await codexUsage() };
+}
+
+/**
+ * What each `ref` (a PR, a fleet task id) cost, over every round of every card
+ * tagged with it: cards, rounds, input and output tokens, priced spend where a
+ * harness reports one, and the lanes and models that ran. Cards with no ref
+ * are grouped under null so the total still adds up. Tokens per PR is
+ * `tokens` of the row for that PR.
+ */
+export function usageByRef(tasks) {
+  const rows = new Map();
+  for (const t of tasks) {
+    const key = t.ref ?? null;
+    if (!rows.has(key)) rows.set(key, { ref: key, cards: 0, rounds: 0, inputTokens: 0, outputTokens: 0, tokens: 0, costUsd: 0, priced: 0, lanes: new Set(), models: new Set() });
+    const row = rows.get(key);
+    row.cards++;
+    for (const r of t.rounds ?? []) {
+      row.rounds++;
+      const i = r.usage?.inputTokens ?? 0;
+      const o = r.usage?.outputTokens ?? 0;
+      row.inputTokens += i;
+      row.outputTokens += o;
+      row.tokens += i + o;
+      if (r.usage?.costUsd != null) { row.costUsd += r.usage.costUsd; row.priced++; }
+      if (r.lane?.name) row.lanes.add(r.lane.name);
+      const model = r.model ?? r.lane?.model;
+      if (model) row.models.add(model);
+    }
+  }
+  return [...rows.values()]
+    .map((r) => ({ ...r, costUsd: r.priced ? r.costUsd : null, lanes: [...r.lanes].sort(), models: [...r.models].sort() }))
+    .sort((a, b) => b.tokens - a.tokens || String(a.ref).localeCompare(String(b.ref)));
 }
 
 // --- the statusline hook --------------------------------------------------
@@ -166,6 +199,6 @@ export async function runStatusline(input, { chain = readChain() } = {}) {
   // No chained statusline: a minimal line of our own.
   if (!json) return '';
   const rl = json.rate_limits ?? {};
-  const parts = [json.model?.display_name ?? json.model?.id ?? null, json.context_window?.used_percentage != null ? `ctx ${Math.round(json.context_window.used_percentage)}%` : null, rl.five_hour ? `5h ${Math.round(rl.five_hour.used_percentage)}%` : null, rl.seven_day ? `7d ${Math.round(rl.seven_day.used_percentage)}%` : null, json.prompt_cache?.warm === true ? 'warm' : json.prompt_cache?.warm === false ? 'cold' : null].filter(Boolean);
+  const parts = [json.model?.display_name ?? json.model?.id ?? null, json.context_window?.used_percentage != null ? `ctx ${Math.round(json.context_window.used_percentage)}%` : null, rl.seven_day ? `7d ${Math.round(rl.seven_day.used_percentage)}%` : null, json.prompt_cache?.warm === true ? 'warm' : json.prompt_cache?.warm === false ? 'cold' : null].filter(Boolean);
   return parts.join(' · ');
 }

@@ -26,6 +26,11 @@ import { CHUNK_BYTES, assertFilesEnabled, blobPath, hasBlob, putBlob, readChunk 
 import { getRecord, setRecord, removeRecord, listRecords } from './store.mjs';
 
 const CALL_TIMEOUT_MS = 120000;
+// The far end's relay ends after four silent beats (src/remote-worker.mjs), so a
+// relay whose connection died without closing does not outlive its owner by a
+// day. Pings go only to a far end whose hello says it answers them; the
+// variable is for the tests.
+const heartbeatMs = () => Number(process.env.MAGI_RELAY_HEARTBEAT_MS) || 30000;
 // A relay that has not said hello by then is stopped, so a hung ssh or a far
 // end that never starts cannot hold a request before its own timeout runs.
 const readyTimeoutMs = () => Number(process.env.MAGI_RELAY_READY_MS) || 30000; // the variable is for the tests
@@ -219,12 +224,19 @@ function openRelay(host) {
   const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
   ready.catch(() => {});
   let chain = Promise.resolve();
-  const payload = { protocol: REMOTE_PROTOCOL, as: localAddress() };
+  const payload = { protocol: REMOTE_PROTOCOL, as: localAddress(), heartbeatMs: heartbeatMs() };
+  let beat = null;
   const child = spawnChannel('ssh', sshArgs(remote, remoteCommand(remote, 'relay', payload)), {
     onLine: (frame) => {
       if (!hello) {
         hello = frame;
-        if (frame?.type === 'magi_relay' && frame.ok) readyResolve();
+        if (frame?.type === 'magi_relay' && frame.ok) {
+          readyResolve();
+          if (frame.heartbeat === true) {
+            beat = setInterval(() => { child.send({ op: 'ping' }).catch(() => { /* the connection is ending */ }); }, heartbeatMs());
+            beat.unref?.();
+          }
+        }
         else readyReject(new BridgeError(frame?.code ?? 'REMOTE_FAILED', `On remote "${host}": ${frame?.message ?? 'the relay did not start'}`));
         return;
       }
@@ -257,6 +269,7 @@ function openRelay(host) {
     },
   });
   const relay = { host, ready, pid: child.pid };
+  child.exited.then(() => clearInterval(beat), () => clearInterval(beat));
   const readyTimer = setTimeout(() => {
     readyReject(new BridgeError('REMOTE_UNREACHABLE', `Remote "${host}" did not start its relay within ${readyTimeoutMs() / 1000} s; it was stopped. Check \`ssh ${remote.ssh.join(' ')}\` and that ${remote.magi} runs there, then retry.`));
     child.kill();

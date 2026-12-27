@@ -25,13 +25,31 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { BridgeError } from './exec.mjs';
-import { appServerRpc, APP_SERVER_ARGS, APP_SERVER_INITIALIZE, codexDisableBridgeFlags } from './transport.mjs';
+import { fileURLToPath } from 'node:url';
+import { appServerRpc, APP_SERVER_ARGS, APP_SERVER_INITIALIZE, codexIsolationFlags } from './transport.mjs';
 
-// The peer must not be able to call back into this orchestrator. Everything
-// else about the run is a request parameter, so the argv is the same for a
-// review, a delegated edit and a resume.
-export function headlessCodexArgs() {
-  return [...APP_SERVER_ARGS, ...codexDisableBridgeFlags()];
+// What a request with allowCommands: false gets. Codex has no approval mode
+// that lets edits through and stops commands (workspace-write runs both), so
+// the shell tool itself is taken away. Codex also reads files through that
+// shell, so the worker is given Magi's read-only file server in its place
+// (src/worker-files.mjs); edits still go through apply_patch.
+const FILES_SERVER = 'magi_files';
+function withheldFlags() {
+  const cli = fileURLToPath(new URL('../bin/magi.mjs', import.meta.url)).replace(/\\/g, '/');
+  const set = (key, value) => ['-c', `mcp_servers.${FILES_SERVER}.${key}=${JSON.stringify(value)}`];
+  return [
+    '-c', 'features.shell_tool=false', '-c', 'features.unified_exec=false',
+    ...set('command', process.execPath.replace(/\\/g, '/')), ...set('args', [cli, 'worker-files']), ...set('startup_timeout_sec', 30),
+  ];
+}
+const WITHHELD_NOTE = `[magi] Shell commands are withheld from this run. Read with the ${FILES_SERVER} tools (read_file, list_files, search, git_read) and edit with apply_patch. Where a check needs a command, name the command for the orchestrator to run and do not report it as passed.`;
+
+// The peer must not be able to call back into this orchestrator, nor reach the
+// user's connectors (codexIsolationFlags). Everything else about the run is a
+// request parameter, so the argv is otherwise the same for a review, a
+// delegated edit and a resume.
+export function headlessCodexArgs({ withholdCommands = false } = {}) {
+  return [...APP_SERVER_ARGS, ...(withholdCommands ? [...codexIsolationFlags({ keep: [] }), ...withheldFlags()] : codexIsolationFlags())];
 }
 
 // Set on the thread and again on the turn, every run including a resume: a
@@ -45,11 +63,10 @@ const ACCESS = {
   write: { sandbox: 'workspace-write', sandboxPolicy: { type: 'workspaceWrite' } },
 };
 
-// Recorded as `codex exec` recorded its threads, so a finished worker is not
-// listed as an interactive session: thread/list's default listing and
-// codexPresence (source in ('cli','vscode')) leave it out, and the engine never
-// queues a request into a thread no process has loaded. ThreadStartParams
-// .threadSource, ThreadSourceKind "exec" (0.160.1 schema).
+// The mark that says a thread was a headless worker's, so the engine never
+// queues a request into one no process has loaded. Codex keeps it in its state
+// database (threads.thread_source) but lists the thread as an interactive one,
+// so codexWorkerThreads and codexPresence read the mark there and leave it out.
 const THREAD_SOURCE = 'exec';
 
 // ponytail: how long a finished worker waits for thread/unsubscribe before
@@ -91,7 +108,19 @@ const unanswered = (method) => new BridgeError('APPSERVER_TIMEOUT', `codex app-s
 // ends. A run Magi has to stop (a setup call unanswered, stdout that is not
 // JSON-RPC) finishes at once with that code; one whose process exits first is
 // judged by runChannel from the exit.
-export function codexAppServerSession({ send, finish, receipt }, { allowWrites = false, resumeThreadId, cwd, model } = {}) {
+// Codex names what went wrong (codexErrorInfo: a string, or an object keyed by
+// it), which is surer than its wording. A dropped stream is named only on the
+// retries; the error that ends the turn then says "other" (0.174.0).
+const nameOf = (info) => (typeof info === 'string' ? info : info && typeof info === 'object' ? Object.keys(info)[0] : null);
+function failureKind(info, retried) {
+  const name = nameOf(info);
+  if (name === 'usageLimitExceeded') return 'spent';
+  if (name === 'serverOverloaded') return 'capacity';
+  const dropped = /^(responseStreamDisconnected|responseStreamConnectionFailed|httpConnectionFailed|responseTooManyFailedAttempts)$/;
+  return dropped.test(name ?? '') || ((!name || name === 'other') && dropped.test(nameOf(retried) ?? '')) ? 'dropped' : null;
+}
+
+export function codexAppServerSession({ send, finish, receipt }, { allowWrites = false, withholdCommands = false, resumeThreadId, cwd, model } = {}) {
   const access = allowWrites ? ACCESS.write : ACCESS.read;
   const turns = new Map(); // id -> { final, last, status, error }
   const notes = new Map(); // clientUserMessageId -> { text, read, into: the turn that accepted it }
@@ -105,6 +134,8 @@ export function codexAppServerSession({ send, finish, receipt }, { allowWrites =
   let steering = 0; // notes without a steer answer yet
   let finished = false;
   let lastError = null;
+  let lastInfo = null; // Codex's own name for the last error, retried ones included
+  let filed = !resumeThreadId; // whether this thread goes to the archive when the run ends
   let baseline = null;
   let usage = null;
 
@@ -126,8 +157,12 @@ export function codexAppServerSession({ send, finish, receipt }, { allowWrites =
     if (finished || !(requestSettled() || errors.length) || active || steering) return;
     finished = true;
     // A server Magi gave up on is stopped without asking it anything more.
+    // A finished worker's thread is archived: it leaves the user's thread list,
+    // and `codex queue` to it is refused. Left listed it took messages nobody
+    // read until the next follow-up swallowed them (0.174.0). open() brings it back.
+    const last = (method) => rpc.request(method, { threadId }, { timeoutMs: UNSUBSCRIBE_WAIT_MS }).catch(() => {});
     const unsubscribed = threadId && !code
-      ? rpc.request('thread/unsubscribe', { threadId }, { timeoutMs: UNSUBSCRIBE_WAIT_MS }).catch(() => {})
+      ? last('thread/unsubscribe').then(() => (filed ? last('thread/archive') : null))
       : Promise.resolve();
     finish(unsubscribed);
   };
@@ -181,6 +216,7 @@ export function codexAppServerSession({ send, finish, receipt }, { allowWrites =
         const t = turn(id);
         t.status = p.turn.status ?? 'completed';
         t.error = p.turn.error?.message ?? lastError;
+        t.kind = t.status === 'failed' ? failureKind(p.turn.error?.codexErrorInfo, lastInfo) : null;
         // [INFERENCE] A turn does not complete with accepted input it has not
         // taken: a steer that Codex accepted into a turn that then completed
         // was read in it. The 2026-10-08 live probe (codex-cli 0.160.1)
@@ -215,6 +251,7 @@ export function codexAppServerSession({ send, finish, receipt }, { allowWrites =
       case 'error':
         // A retried error is not the outcome; the last unretried one explains a failed turn.
         if (!p.willRetry && p.error?.message) lastError = p.error.message;
+        if (p.willRetry) lastInfo = p.error?.codexErrorInfo ?? null;
         return;
     }
   }
@@ -230,6 +267,9 @@ export function codexAppServerSession({ send, finish, receipt }, { allowWrites =
     await answer('initialize', APP_SERVER_INITIALIZE);
     await rpc.notify('initialized', {});
     const thread = { cwd, approvalPolicy: 'never', sandbox: access.sandbox, ...(model ? { model } : {}) };
+    // Refused for a thread that is not archived, which is as good. One that was
+    // goes back when the run ends; a thread the user keeps listed stays listed.
+    if (resumeThreadId) filed = !(await rpc.request('thread/unarchive', { threadId: resumeThreadId }, { timeoutMs: REQUEST_WAIT_MS })).error;
     const opened = resumeThreadId
       ? await answer('thread/resume', { threadId: resumeThreadId, ...thread })
       : await answer('thread/start', { ...thread, threadSource: THREAD_SOURCE });
@@ -238,7 +278,7 @@ export function codexAppServerSession({ send, finish, receipt }, { allowWrites =
     requested = true;
     const started = await answer('turn/start', {
       threadId,
-      input: inputOf(text),
+      input: inputOf(withholdCommands ? `${text}\n\n${WITHHELD_NOTE}` : text),
       clientUserMessageId: randomUUID(),
       cwd,
       approvalPolicy: 'never',
@@ -250,6 +290,7 @@ export function codexAppServerSession({ send, finish, receipt }, { allowWrites =
 
   return {
     get finished() { return finished; },
+    get sessionId() { return threadId; },
     // A refusal or a timeout is the run's error. A failed write is not an
     // answer: the process is gone or going, and its exit (with its stderr) is
     // the verdict.
@@ -324,6 +365,7 @@ export function codexAppServerSession({ send, finish, receipt }, { allowWrites =
       const r = { message: t?.final ?? t?.last ?? '', sessionId: threadId, errors: [...errors] };
       if (t?.status === 'failed') r.errors.push(t.error ?? 'Codex reported a failed turn.');
       else if (t?.status === 'interrupted') r.errors.push('Codex interrupted the turn before it finished.');
+      if (t?.kind) r.kind = t.kind;
       if (code) r.code = code;
       if (usage) r.usage = usage;
       return r;

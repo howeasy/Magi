@@ -71,11 +71,11 @@ test('a diffRef shaped like a git option is refused and never reaches git as one
   assert.equal(existsSync(target), false);
 
   // The second guard, for a caller that reaches the snapshot directly.
-  const snap = repoSnapshot(cwd, `--output=${target}`);
+  const snap = await repoSnapshot(cwd, `--output=${target}`);
   assert.equal(existsSync(target), false, 'git read it as a revision, not as --output');
   assert.equal(snap.diffSha256, null, 'and pinned nothing rather than the hash of an empty diff');
-  assert.match(repoSnapshot(cwd, 'HEAD~1..HEAD').diffSha256, /^[0-9a-f]{64}$/, 'a real range still pins');
-  assert.match(repoSnapshot(cwd, 'worktree').diffBody, /three/);
+  assert.match((await repoSnapshot(cwd, 'HEAD~1..HEAD')).diffSha256, /^[0-9a-f]{64}$/, 'a real range still pins');
+  assert.match((await repoSnapshot(cwd, 'worktree')).diffBody, /three/);
 });
 
 test('an omp-orchestrated card names omp_peer to a Claude or Codex worker', async () => {

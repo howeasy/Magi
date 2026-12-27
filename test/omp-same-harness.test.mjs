@@ -155,7 +155,9 @@ test('OMP selection fails closed without caller identity and excludes unverifiab
   const f = fixture(t);
   const args = { taskId: 'unknown-origin', task: 'Must not dispatch', workingDirectory: f.cwd, delivery: 'live', wait: false };
   for (const caller of [f.engine(null), f.engine(f.owner, false), f.engine({ agent: 'omp', pid: f.owner.pid })]) {
-    refused(await caller.handleRequest(args), 'AMBIGUOUS_ORIGIN');
+    const result = await caller.handleRequest(args);
+    refused(result, 'AMBIGUOUS_ORIGIN');
+    assert.match(textOf(result), /omp config set mcp\.shared false/);
   }
   assert.equal(readTask('unknown-origin'), null);
   assert.equal(f.sent.length, 0);

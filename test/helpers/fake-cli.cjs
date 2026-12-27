@@ -314,6 +314,15 @@ if (name) {
             process.stderr.write('SQLiteError: disk I/O error; code: "SQLITE_IOERR_TRUNCATE"\n');
             process.exit(1);
           }
+          // FAKE_CLI_SPENT_MODELS: the models (as --model gives them, `*` for none) whose
+          // provider has spent its limit; the turn fails with FAKE_CLI_SPENT_TEXT, as omp reports it.
+          const spentModels = (process.env.FAKE_CLI_SPENT_MODELS ?? '').split(',').filter(Boolean);
+          const modelAt = process.argv.indexOf('--model');
+          if (spentModels.includes(modelAt >= 0 ? process.argv[modelAt + 1] : '*')) {
+            ok();
+            out({ type: 'prompt_result', id: cmd.id, status: 'error', error: { message: process.env.FAKE_CLI_SPENT_TEXT ?? '429 OpenCode Go usage limit reached (monthly, resets in 9d 14h). (type=GoUsageLimitError) retry-after-ms=829011000' }, sessionSettled: true });
+            return;
+          }
           ok();
           omp.begin([cmd.id], cmd.message);
           settle();
@@ -363,6 +372,19 @@ if (name) {
         }
       },
     };
+
+    // omp's own record of what its advisor did, beside the session file.
+    // FAKE_OMP_ADVISOR: ok (default), fail (every call), some (one of two), none.
+    if (name === 'omp' && args.includes('--advisor')) {
+      const root = path.join(process.env.PI_CODING_AGENT_DIR || path.join(process.env.USERPROFILE || process.env.HOME, '.omp', 'agent'), 'sessions', '-fake');
+      const turn = (stopReason, more = {}) => JSON.stringify({ type: 'message', message: { role: 'assistant', content: [], stopReason, timestamp: Date.now(), ...more } });
+      const bad = turn('error', { errorStatus: 402, errorMessage: 'API error (402): limit is used up. Add balance at https://example.invalid/console/org_SECRET/billing to keep going' });
+      const old = turn('stop', { timestamp: Date.now() - 86400000 }); // an earlier run of the same session
+      const lines = { ok: [turn('stop')], some: [bad, turn('stop')], fail: [old, bad, bad], none: [old] }[process.env.FAKE_OMP_ADVISOR || 'ok'];
+      fs.mkdirSync(path.join(root, '2026_omp-sess-fake'), { recursive: true });
+      fs.writeFileSync(path.join(root, '2026_omp-sess-fake.jsonl'), '');
+      fs.writeFileSync(path.join(root, '2026_omp-sess-fake', '__advisor.jsonl'), lines.join('\n') + '\n');
+    }
 
     const peer = name === 'omp' ? omp : claude;
     function settle() {

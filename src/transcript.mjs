@@ -96,6 +96,7 @@ export async function transcriptTail(row, { limit = 40 } = {}) {
     const c = msg.content;
     const text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((p) => p.type === 'text').map((p) => p.text).join('\n') : '';
     if (!text.trim()) continue; // tool calls and results are not the conversation
+    if (msg.role === 'toolResult') continue; // omp's; see above
     if (msg.role === 'user' && text.trimStart().startsWith('<')) continue; // harness notifications, not the user
     out.push({ role: msg.role ?? l.type, text, at: l.timestamp ? Date.parse(l.timestamp) : null });
   }

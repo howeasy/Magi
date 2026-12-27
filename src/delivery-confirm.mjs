@@ -50,15 +50,17 @@ function appendedRecords(cursor, inspectRecord) {
   const decoder = new StringDecoder('utf8');
   let offset = cursor;
   let pending = '';
-  return async (path, deadline) => {
+  // The window bounds a pass, not the deadline: a refresh runs at timeout 0, and
+  // a record cut at a chunk boundary would then never be read.
+  // ponytail: evidence past INSPECTION_BYTES stays unconfirmed on a fresh
+  // scanner; stored scan offsets would lift that.
+  return async (path) => {
     if (!path) return;
     const fd = openSync(path, 'r');
     try {
       const endOffset = fstatSync(fd).size;
       let inspected = 0;
       while (offset < endOffset && inspected < INSPECTION_BYTES) {
-        // A zero deadline still allows one bounded chunk inspection.
-        if (inspected > 0 && Date.now() >= deadline) break;
         const size = readSync(fd, buffer, 0, Math.min(buffer.length, INSPECTION_BYTES - inspected, endOffset - offset), offset);
         if (!size) break;
         offset += size;
@@ -77,6 +79,30 @@ function appendedRecords(cursor, inspectRecord) {
       }
     } finally { closeSync(fd); }
   };
+}
+
+/**
+ * A stored receipt's status read again from the receiver's own history, or null
+ * when nothing better is known than what it already says. Sends nothing.
+ */
+export async function laterDeliveryStatus(receipt) {
+  // Remote ids refer to that machine's history, never this one's databases or transcripts.
+  if (String(receipt.via ?? '').startsWith('relay:')) return null;
+  const current = receipt.deliveryStatus ?? 'unconfirmed';
+  if (!['queued_unread', 'unconfirmed', 'accepted'].includes(current)) return null;
+  let status;
+  if (String(receipt.via ?? '').startsWith('headless:') && receipt.workerPid && receipt.messageId) {
+    status = await confirmHeadlessNote({ pid: receipt.workerPid, frameId: receipt.messageId, timeoutMs: 0 });
+  } else if (receipt.to === 'codex' && (receipt.clientId || receipt.marker)) {
+    status = await confirmCodex({ threadId: receipt.threadId, clientId: receipt.clientId, marker: receipt.marker, cursor: receipt.cursor, timeoutMs: 0 });
+  } else if (receipt.to === 'claude' && receipt.marker && Number.isFinite(receipt.cursor)) {
+    status = await confirmClaude({ session: receipt.target, transcriptPath: receipt.transcriptPath, cursor: receipt.cursor, marker: receipt.marker, timeoutMs: 0 });
+  } else if (receipt.to === 'omp' && receipt.marker && Number.isFinite(receipt.cursor)) {
+    status = await confirmOmp({ session: receipt.target, sessionFile: receipt.sessionFile, cursor: receipt.cursor, marker: receipt.marker, frameId: receipt.messageId, timeoutMs: 0 });
+  }
+  // queued_unread is progress over a bare write or a desktop acceptance:
+  // a steer found in history but not yet read by the model.
+  return ['received', 'received_mid_turn', 'failed'].includes(status) || (status === 'queued_unread' && current !== 'queued_unread') ? status : null;
 }
 
 export async function confirmClaude({ sessionId, cwd, session, transcriptPath, cursor = 0, marker, timeoutMs } = {}) {

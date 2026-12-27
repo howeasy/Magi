@@ -1,9 +1,9 @@
 // Request/reply contract shared by both directions.
 import { createHash, randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { copyFileSync, readdirSync, statSync, unlinkSync, utimesSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { copyFileSync, mkdirSync, readdirSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname, resolve } from 'node:path';
+import { join, delimiter, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // The CLI, spelled so a peer can run it from any shell: `magi` is on no
@@ -105,7 +105,7 @@ const BASE_SECTIONS = [
   'RECOMMENDATION - what you would actually do.',
 ];
 const TESTS_SECTION =
-  'TESTS / VERIFICATION - the checks that would catch the problems you found.';
+  'TESTS / VERIFICATION - the checks that would catch the problems you found. For each check you say you ran, give the exact command and its exit code; call a result without both unverified.';
 const CLAIMS_SECTION =
   'CLAIMS - one row per claim: the claim, a verdict of VERIFIED / FALSE / MISLEADING / UNVERIFIED, the evidence, the source, and your confidence.';
 const VERDICT_SECTION = 'VERDICT - A, B, or a combination, with the deciding evidence.';
@@ -207,20 +207,48 @@ export function redactValue(value) {
 
 // --- repository snapshot ---------------------------------------------------
 
-const MAX_DIFF_BODY = 60000;
+export const MAX_DIFF_BODY = 60000;
 
-function git(args, cwd) {
-  try {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf-8',
-      maxBuffer: 64 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    }).trim();
-  } catch {
-    return null;
+// What a snapshot may cost. It runs before every request, so it is bounded: one
+// taken in a folder with 43 GB of untracked files held its server for 5.5
+// minutes, and every queued run on the host behind it (2026-12-26). Past the
+// time, or with more untracked content than this, the snapshot says what it
+// left out and the request goes on.
+const SNAPSHOT_MS = 30_000;
+const UNTRACKED_MAX_BYTES = 200 * 1024 * 1024;
+const UNTRACKED_MAX_FILES = 20_000;
+const snapshotMs = () => { const n = Number(process.env.MAGI_SNAPSHOT_MS); return Number.isFinite(n) && n > 0 ? n : SNAPSHOT_MS; };
+
+// One git call inside a snapshot's budget ({cwd, deadline, timedOut}). Never
+// synchronous: the server answers other calls, and polls its queued runs, meanwhile.
+function git(args, budget, env) {
+  const left = budget.deadline - Date.now();
+  if (left <= 0) { budget.timedOut = true; return Promise.resolve(null); }
+  return new Promise((done) => {
+    execFile('git', args, { cwd: budget.cwd, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024, windowsHide: true, timeout: left, ...(env ? { env: { ...process.env, ...env } } : {}) }, (e, stdout) => {
+      if (e?.killed && Date.now() >= budget.deadline) budget.timedOut = true;
+      done(e ? null : stdout.trim());
+    });
+  });
+}
+
+/**
+ * Untracked files .gitignore allows, as {files, bytes, over}: `over` when
+ * adding them would cost more than a snapshot may. Null when git cannot say.
+ */
+export async function untrackedSize(cwd, { maxBytes = UNTRACKED_MAX_BYTES, maxFiles = UNTRACKED_MAX_FILES, deadline = Date.now() + snapshotMs() } = {}) {
+  const budget = { cwd, deadline };
+  const top = await git(['rev-parse', '--show-toplevel'], budget);
+  if (!top) return null;
+  budget.cwd = top;
+  const listed = await git(['ls-files', '--others', '--exclude-standard', '-z'], budget);
+  if (listed === null) return null;
+  const names = listed.split('\0').filter(Boolean);
+  let bytes = 0;
+  if (names.length <= maxFiles) {
+    for (const name of names) { try { bytes += statSync(join(top, name)).size; } catch { /* gone since */ } }
   }
+  return { files: names.length, bytes, over: names.length > maxFiles || bytes > maxBytes };
 }
 
 const STAGED_REFS = ['--staged', 'staged', '--cached'];
@@ -232,7 +260,7 @@ export function optionShapedRef(ref) {
   return typeof ref === 'string' && ref.startsWith('-') && !STAGED_REFS.includes(ref);
 }
 
-function diffRefArgs(ref) {
+export function diffRefArgs(ref) {
   if (ref === 'worktree' || ref === '') return [];
   if (STAGED_REFS.includes(ref)) return ['--cached'];
   return ['--end-of-options', ref];
@@ -248,16 +276,16 @@ function diffRefArgs(ref) {
 //    `add -A` (`ls-files -v` tags them lowercase or S).
 // A force-added ignored file is the one difference: the copy keeps it
 // tracked, so it is in the tree, as it would be in the user's next commit.
-function seedableIndex(cwd, gitPath) {
+async function seedableIndex(budget, gitPath) {
   if (!gitPath) return null;
-  const path = resolve(cwd, gitPath);
+  const path = resolve(budget.cwd, gitPath);
   try {
     if (readdirSync(dirname(path)).some((name) => name.startsWith('sharedindex.'))) return null;
     if (!statSync(path).isFile()) return null;
   } catch {
     return null; // no index yet, or unreadable: start from HEAD
   }
-  const tags = git(['ls-files', '-v'], cwd);
+  const tags = await git(['ls-files', '-v'], budget);
   if (tags === null || /^(?:[a-z]|S) /m.test(tags)) return null;
   return path;
 }
@@ -265,16 +293,19 @@ function seedableIndex(cwd, gitPath) {
 // Git against a throwaway index holding the whole working tree, untracked files
 // included, so the real index is untouched. `fn` gets a runner for that index.
 // `seed` is a real index to start from (seedableIndex), else HEAD.
-function withTempIndex(cwd, fn, seed = null) {
+// The blobs `add` writes go to a throwaway store that reads through to the
+// repository's own: only the tree's id is kept, and written into the
+// repository they stayed as loose objects nobody pruned (37 GB in one, 2026-12-26).
+async function withTempIndex(budget, fn, { seed = null, objects = null, trackedOnly = false } = {}) {
   const tmp = join(tmpdir(), `magi-index-${randomUUID().slice(0, 8)}`);
-  const env = { ...process.env, GIT_INDEX_FILE: tmp };
-  const run = (args) => {
-    try {
-      return execFileSync('git', args, { cwd, env, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim();
-    } catch {
-      return null;
-    }
-  };
+  const store = objects ? `${tmp}.objects` : null;
+  const env = { GIT_INDEX_FILE: tmp };
+  if (store) {
+    mkdirSync(store);
+    env.GIT_OBJECT_DIRECTORY = store;
+    env.GIT_ALTERNATE_OBJECT_DIRECTORIES = [objects, process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES].filter(Boolean).join(delimiter);
+  }
+  const run = (args) => git(['-c', 'core.looseCompression=0', ...args], budget, env);
   const seeded = () => {
     if (!seed) return false;
     try {
@@ -292,29 +323,40 @@ function withTempIndex(cwd, fn, seed = null) {
     }
   };
   try {
-    if (!seeded() && run(['read-tree', 'HEAD']) === null) return null;
-    if (run(['add', '-A']) === null) return null;
-    return fn(run);
+    if (!seeded() && (await run(['read-tree', 'HEAD'])) === null) return null;
+    if ((await run(['add', trackedOnly ? '-u' : '-A', ...(trackedOnly ? [':/'] : [])])) === null) return null;
+    return await fn(run);
   } finally {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      /* never created */
+    // A git killed at the deadline leaves its lock file, and Windows may hold a file a moment longer.
+    for (const path of [tmp, `${tmp}.lock`, store]) {
+      if (path) try { rmSync(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* the temp sweep takes it */ }
     }
   }
 }
 
 // The whole working tree as one id. `git diff` alone misses untracked files,
 // and an empty diff hashes to the SHA-256 of "" regardless of what the tree holds.
-function worktreeTree(cwd, seed) {
-  return withTempIndex(cwd, (run) => run(['write-tree']), seed);
+function worktreeTree(budget, options) {
+  return withTempIndex(budget, (run) => run(['write-tree']), options);
 }
 
 // `everything` diffs the whole tree, staged, unstaged and untracked, against
 // `diffRef` (a commit; 'worktree' means HEAD). A bake-off needs that: an
 // implementation may sit uncommitted, staged, or committed on top of the base,
 // and the artifact must be the same thing in all three cases.
-export function repoSnapshot(cwd, diffRef, { everything = false } = {}) {
+//
+// `note` says what the snapshot could not cover (too much untracked content, or
+// out of time); a tree id beside it covers tracked files only.
+export async function repoSnapshot(cwd, diffRef, { everything = false } = {}) {
+  const budget = { cwd, deadline: Date.now() + snapshotMs(), timedOut: false };
+  const snap = await takeSnapshot(budget, cwd, diffRef, everything);
+  if (budget.timedOut) snap.note = [snap.note, `the snapshot of this repository ran out of time (${Math.round(snapshotMs() / 1000)} s; MAGI_SNAPSHOT_MS), so ${diffRef && !snap.diffSha256 ? 'the diff is not pinned' : 'its tree id may be missing'}`].filter(Boolean).join('; ');
+  return snap;
+}
+
+const megabytes = (n) => `${Math.round(n / 1024 / 1024).toLocaleString('en-US')} MB`;
+
+async function takeSnapshot(budget, cwd, diffRef, everything) {
   const snap = {
     cwd,
     branch: null,
@@ -328,28 +370,30 @@ export function repoSnapshot(cwd, diffRef, { everything = false } = {}) {
     diffBody: null,
   };
   // One process for three answers: each git spawn is 25-40 ms on Windows.
-  const rev = git(['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD', '--git-path', 'index'], cwd)?.split(/\r?\n/);
-  if (!rev || rev.length < 3) return snap; // not a git repo, or no commit yet; still usable
+  const rev = (await git(['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD', '--git-path', 'index', '--git-path', 'objects'], budget))?.split(/\r?\n/);
+  if (!rev || rev.length < 4) return snap; // not a git repo, or no commit yet; still usable
   [snap.head, snap.branch] = rev;
   // Status first: it refreshes the real index's stat cache that a seed copies.
-  const status = git(['status', '--porcelain'], cwd);
+  const status = await git(['status', '--porcelain'], budget);
   snap.dirty = status === null ? null : status.length > 0;
   snap.untracked = status === null ? null : status.split(/\r?\n/).filter((l) => l.startsWith('??')).length;
-  const seed = seedableIndex(cwd, rev[2]);
-  snap.treeSha = worktreeTree(cwd, seed);
+  const loose = snap.untracked ? await untrackedSize(cwd, { deadline: budget.deadline }) : null;
+  if (loose?.over) snap.note = `untracked files are left out of the tree id${everything || diffRef === 'worktree' ? ' and the diff' : ''}: ${loose.files.toLocaleString('en-US')} files${loose.bytes ? `, ${megabytes(loose.bytes)}` : ''}. Add what does not belong in the repository to .gitignore`;
+  const options = { seed: await seedableIndex(budget, rev[2]), objects: resolve(cwd, rev[3]), trackedOnly: Boolean(loose?.over) };
+  snap.treeSha = await worktreeTree(budget, options);
   if (!diffRef) return snap;
   let body;
   if (everything) {
     const base = diffRef === 'worktree' ? 'HEAD' : diffRef;
-    const r = withTempIndex(cwd, (run) => ({ body: run(['diff', '--cached', '--end-of-options', base]), stat: run(['diff', '--cached', '--stat', '--end-of-options', base]) }), seed);
+    const r = await withTempIndex(budget, async (run) => ({ body: await run(['diff', '--cached', '--end-of-options', base]), stat: await run(['diff', '--cached', '--stat', '--end-of-options', base]) }), options);
     if (!r || r.body === null) return snap;
     body = r.body;
     snap.diffStat = r.stat;
   } else {
     const args = diffRefArgs(diffRef);
-    body = git(['diff', ...args], cwd);
+    body = await git(['diff', ...args], budget);
     if (body === null) return snap;
-    snap.diffStat = git(['diff', '--stat', ...args], cwd);
+    snap.diffStat = await git(['diff', '--stat', ...args], budget);
   }
   snap.diffSha256 = createHash('sha256').update(body).digest('hex');
   snap.diffBody = body.length <= MAX_DIFF_BODY ? body : null;
@@ -387,6 +431,7 @@ function snapshotLines(s) {
     lines.push(`working tree: ${s.dirty ? 'dirty' : 'clean'}${s.untracked ? `, ${s.untracked} untracked` : ''}`);
   }
   if (s.treeSha) lines.push(`worktree tree: ${s.treeSha}`);
+  if (s.note) lines.push(`note: ${s.note}`);
   if (s.diffSha256) lines.push(`diff sha256: ${s.diffSha256}`);
   if (s.diffStat) lines.push('', 'diff stat:', s.diffStat);
   if (s.diffBody) lines.push('', 'diff:', '```diff', s.diffBody, '```');
@@ -467,6 +512,7 @@ export function composeRequest(o) {
     const turn = [
       `PEER TURN ${PROTOCOL} task_id=${o.taskId} turn=${round} mode=${mode} orchestrator=${o.orchestrator}${senderTag(o.sender)} write_policy=${writePolicy}`,
       '', 'ASK', o.task, spec.ask,
+      ...(o.projectRules ? ['', 'PROJECT RULES', o.projectRules] : []),
       ...(o.context ? ['', 'CONTEXT', o.context] : []),
       ...(o.counterpartyClaims ? ['', 'COUNTERPARTY CLAIMS', o.counterpartyClaims] : []),
       '', 'INDEPENDENCE', o.independence === false ? "Engage the orchestrator's included position directly." : 'Reach your own conclusion from the evidence; prior agreement is not proof.',
@@ -494,7 +540,8 @@ export function composeRequest(o) {
         ? policyLine
         : 'You may modify files inside the stated working directory only.',
     // A worker on another machine works in a copy; the paths below are the orchestrator's.
-    ...(o.host ? [`You run on ${o.host}, in a git worktree holding a copy of the orchestrator's tree (its HEAD plus uncommitted and untracked files). The working directory named below is the orchestrator's path on its own machine; yours is your current directory, and it counts as "the stated working directory". Paths relative to the repository root mean the same in both.${writePolicy === 'read-only' ? '' : ' Your edits reach the orchestrator as a branch it reviews; leave them uncommitted, Magi commits them.'}`] : []),
+    ...(o.host && o.inPlace ? [`You run on ${o.host}, in the working directory named below, which is a folder on that machine and not a copy.${writePolicy === 'read-only' ? '' : ' Your edits stay there: leave them uncommitted unless the task says otherwise, and list the files you changed.'}`]
+      : o.host ? [`You run on ${o.host}, in a git worktree holding a copy of the orchestrator's tree (its HEAD plus uncommitted and untracked files). The working directory named below is the orchestrator's path on its own machine; yours is your current directory, and it counts as "the stated working directory". Paths relative to the repository root mean the same in both.${writePolicy === 'read-only' ? '' : ' Your edits reach the orchestrator as a branch it reviews; leave them uncommitted, Magi commits them.'}`] : []),
     // A live session on another machine works its own checkout, not a copy.
     ...(o.orchestratorHost ? [`The orchestrator runs on another machine (${o.orchestratorHost}). The working directory named below and any paths in this request are its own; you work in your own checkout here.${writePolicy === 'read-only' ? '' : ' Your edits stay on this machine: say in your reply what you changed and where, ideally as a commit or branch the orchestrator can fetch.'}`] : []),
     '',
@@ -503,6 +550,8 @@ export function composeRequest(o) {
   p.push('TASK', spec.brief, '', o.task, '');
   p.push('MODE', `${mode}. ${spec.ask}`, '');
 
+  // The operator's own standing rules for this folder (src/projects.mjs).
+  if (o.projectRules) p.push('PROJECT RULES', 'Set by the operator for this project; they hold for the whole task.', o.projectRules, '');
   if (o.context) p.push('CONTEXT', o.context, '');
 
   // What the project already knows about this, from shared memory: data
@@ -622,6 +671,9 @@ export function composeSpill(o) {
   return `PEER REQUEST ${PROTOCOL} task_id=${o.taskId} (body too large to inline)\nRead the full request at: ${o.path}\nThen reply with ${o.replyTool} kind="reply" and taskId="${o.taskId}"${o.round ? ` round=${o.round}` : ''}.`;
 }
 
+// `terse`: the orchestrator's session has already read the full closing paragraph on an earlier
+// card, so the reply carries the one-line form. Both open with the sentence the magi-view mod
+// cuts the footer at (claude-mod/hooks/clean-peer-text.ts).
 export function composeReply(o) {
   const head = [
     `PEER REPLY ${PROTOCOL}`,
@@ -629,7 +681,10 @@ export function composeReply(o) {
     `round=${o.round ?? 1}`,
     `from=${o.from}${senderTag(o.sender)}`,
   ].join(' ');
-  return `${head}\n\n${redact(o.body).text}\n\nCheck each material finding against the source. Continue this card with kind="request" taskId="${o.taskId}", or talk during it with kind="note" taskId="${o.taskId}". When the card ends, record one kind="outcome" taskId="${o.taskId}" covering every answered turn (accepted = checked and held, rejected = checked and disproved, open = unchecked or unresolved, named in body).`;
+  const foot = o.terse
+    ? `Check each material finding against the source. Continue with kind="request" taskId="${o.taskId}", or record kind="outcome" taskId="${o.taskId}" when done.`
+    : `Check each material finding against the source. Continue with kind="request" taskId="${o.taskId}" or talk with kind="note"; when the card ends record one kind="outcome" taskId="${o.taskId}" covering every answered turn (accepted = held, rejected = disproved, open = unchecked, named in body).`;
+  return `${head}\n\n${redact(o.body).text}\n\n${foot}`;
 }
 
 // --- reply parsing ---------------------------------------------------------

@@ -1,0 +1,50 @@
+{
+  "_comment": "Example <MAGI_HOME>/lanes.json for a small fleet. The selectors are what `omp models --json` listed (omp 18.22.1) on 2026-11-24; check each with `omp models find <word>` on the host before use, since a wrong selector fails the run. A lane marked onRequest is never a fallback; it runs only when asked for by name. allowCommands applies only to a card opened with allowWrites and needs MAGI_WORKER_WRAPPER (deploy/magi-bwrap-wrapper.mjs).",
+  "lanes": {
+    "deepseek": {
+      "harness": "omp",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "allowCommands": true,
+      "timeoutMs": 2400000,
+      "concurrency": 2,
+      "pointer": true,
+      "fallback": ["sol"],
+      "note": "default bulk lane"
+    },
+    "sol": {
+      "harness": "omp",
+      "model": "openai-codex/gpt-6.2-sol",
+      "allowCommands": true,
+      "timeoutMs": 2400000,
+      "concurrency": 2,
+      "pointer": true,
+      "note": "GPT-6.2 Sol only (the hosts' omp roles use it); deepseek falls back here"
+    },
+    "glm": {
+      "harness": "omp",
+      "model": "opencode-go/glm-5.3",
+      "allowCommands": true,
+      "timeoutMs": 2400000,
+      "concurrency": 2,
+      "pointer": true,
+      "onRequest": true,
+      "note": "explicit request only"
+    },
+    "claude-opus": {
+      "harness": "omp",
+      "model": "nous-portal/anthropic/claude-opus-5.5",
+      "timeoutMs": 2400000,
+      "concurrency": 1,
+      "onRequest": true,
+      "note": "on request only"
+    },
+    "gpt-astra": {
+      "harness": "omp",
+      "model": "openai-codex/gpt-6-astra",
+      "timeoutMs": 2400000,
+      "concurrency": 1,
+      "onRequest": true,
+      "note": "on request only"
+    }
+  }
+}
