@@ -97,9 +97,12 @@ test('a linked worktree\'s git directories are writable so it can commit, unless
   execFileSync('git', ['worktree', 'add', '-q', wt, '-b', 'task'], { cwd: main });
   const run = (extra) => { const { opts, worker } = parseArgv([...extra, '--', 'true']); return pairs(buildBwrap({ opts, worker, home, env: { MAGI_WORKER_CWD: wt } }).args, '--bind').map((p) => p[1]); };
   const dirs = run([]);
-  const gitdir = join(realpathSync(main), '.git', 'worktrees', 'wt');
-  assert.ok(dirs.some((d) => realpathSync(d) === realpathSync(gitdir)), 'the worktree\'s own git directory');
-  assert.ok(dirs.some((d) => realpathSync(d) === realpathSync(join(main, '.git'))), 'the main repository\'s, where objects and refs go');
+  // .native expands a Windows short name (RUNNER~1): git records the long path, the temp folder may be named by the short one.
+  const long = (p) => (existsSync(p) ? realpathSync.native(p) : p);
+  const gitdir = join(main, '.git', 'worktrees', 'wt');
+  assert.ok(existsSync(gitdir));
+  assert.ok(dirs.some((d) => long(d) === long(gitdir)), 'the worktree\'s own git directory');
+  assert.ok(dirs.some((d) => long(d) === long(join(main, '.git'))), 'the main repository\'s, where objects and refs go');
   const ro = run(['--git', 'ro']);
   assert.ok(!ro.some((d) => d.includes('.git')), '--git ro leaves them read-only');
 });
